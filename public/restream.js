@@ -16,6 +16,7 @@
   const rowsEl = document.getElementById("restreamRows");
   const noteEl = document.getElementById("restreamNote");
   const protocolSelect = document.getElementById("streamProtocol");
+  const reloadButton = document.getElementById("restreamReload");
   if (!panel || !rowsEl) return;
 
   const YOUTUBE_RED = "#FF0000";
@@ -61,8 +62,15 @@
     cameras = (cameras || []).map((camera) => (camera.id === updated.id ? updated : camera));
   }
 
+  // Reads the box's cameras from DigitalPool again. A sign-in, Page choice or
+  // settings form that's open stays open: only what DigitalPool holds is replaced.
   async function load() {
+    if (busy) return;
     busy = "load";
+    if (reloadButton) {
+      reloadButton.disabled = true;
+      reloadButton.classList.add("spinning");
+    }
     render();
     try {
       const data = await request("GET", "/api/restream");
@@ -73,6 +81,10 @@
       loadError = err;
     } finally {
       busy = null;
+      if (reloadButton) {
+        reloadButton.disabled = false;
+        reloadButton.classList.remove("spinning");
+      }
       render();
     }
   }
@@ -397,6 +409,7 @@
   });
   if (protocolSelect) protocolSelect.addEventListener("change", render);
   document.addEventListener("dp:stream-config-loaded", render);
+  if (reloadButton) reloadButton.addEventListener("click", () => load());
 
   load();
 })();

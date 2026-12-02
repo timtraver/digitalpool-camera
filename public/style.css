@@ -2582,6 +2582,9 @@ footer {
   background: rgba(6, 16, 27, 0.55);
 }
 .restream-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin-bottom: 6px;
   font-size: 11px;
   font-weight: 700;
@@ -2760,3 +2763,31 @@ footer {
 .restream-note-ok { background: rgba(102, 187, 106, 0.12); color: #9fd9a2; }
 .restream-note-error, .restream-error { color: #ff8a8a; }
 .restream-note-error { background: rgba(255, 107, 107, 0.1); }
+
+.restream-reload {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(18, 199, 255, 0.25);
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.7);
+  cursor: pointer;
+}
+.restream-reload:hover:not(:disabled) {
+  color: #12c7ff;
+  border-color: rgba(18, 199, 255, 0.6);
+}
+.restream-reload:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.restream-reload.spinning svg {
+  animation: restream-spin 0.9s linear infinite;
+}
+@keyframes restream-spin {
+  to { transform: rotate(360deg); }
+}
