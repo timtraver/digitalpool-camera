@@ -8090,7 +8090,11 @@ server.listen(PORT, async () => {
     // "all readers disconnected" / "reader disconnected" / "shutdown" are how a
     // recording is SUPPOSED to end. Anything else ended it against our wishes —
     // ffmpeg dying mid-match, or the disk filling up.
-    const expected = /readers? disconnected|shutdown|disabled|manual/i.test(rec.reason || "");
+    //
+    // A split ("split at 60 min", "split manually") is also one of ours: the
+    // recorder closes the file on purpose and opens the next in the same
+    // breath, so there is nothing to tell anyone about.
+    const expected = /readers? disconnected|shutdown|disabled|manual|^split\b/i.test(rec.reason || "");
     if (expected) return;
     const gb = (rec.bytes / 1073741824).toFixed(2);
     alerts.sendAlert({
