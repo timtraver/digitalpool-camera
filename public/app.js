@@ -71,9 +71,9 @@ function applyProtocolLocks() {
   if (note && noteText) {
     if (selectedProtocolLocked()) {
       noteText.textContent =
-        "⛔ This output mode needs the Advanced Streaming package. Your plan can stream to "
-        + "YouTube, Facebook or your own RTMP destination — switch to one of those, or upgrade "
-        + "at digitalpool.com to stream back to DigitalPool.";
+        "⛔ This output mode needs the Advanced Streaming package. Your plan can push to your own "
+        + "RTMP destination (such as a YouTube or Facebook stream key) — switch to RTMP Push, or "
+        + "upgrade at digitalpool.com to stream back to DigitalPool.";
       note.style.display = "";
     } else if (lockedProtocols.length) {
       noteText.textContent =
@@ -108,7 +108,7 @@ function applyOverlayEntitlement() {
 
 /** What each package means to the operator, in the order the panel lists them. */
 const PLAN_FEATURES = [
-  { key: null, label: "Stream to YouTube, Facebook or your own RTMP destination",
+  { key: null, label: "Push to your own RTMP destination (such as a YouTube or Facebook stream key)",
     detail: "Included with every plan" },
   { key: "datacenter", label: "Stream back to DigitalPool (RTSP / SRT Server output)",
     detail: "Advanced Streaming package" },
@@ -537,6 +537,9 @@ function switchCamera(newIdx) {
   loadStreamConfig().then(() => {
     if (_audioDevicesLoaded) loadAudioDevices();
   });
+
+  // Stream Destinations (restream.js) follow the selected camera
+  document.dispatchEvent(new CustomEvent("dp:camera-switched", { detail: { cameraIndex: activeCamIndex } }));
 
   // Refresh the connection info box for the correct camera's paths/ports
   // (loadStreamConfig also calls this after the fetch, but update immediately
@@ -2087,11 +2090,6 @@ const connectionInfoExtra = document.getElementById("connectionInfoExtra");
 const destinationRow = document.getElementById("destinationRow");
 const copyConnectionUrlBtn = document.getElementById("copyConnectionUrl");
 
-// YouTube mode UI helpers
-const youtubeKeyRow       = document.getElementById("youtubeKeyRow");
-const youtubeKeyHint      = document.getElementById("youtubeKeyHint");
-const youtubeStreamKeyInput = document.getElementById("youtubeStreamKey");
-const toggleYoutubeKeyBtn = document.getElementById("toggleYoutubeKey");
 const destinationLabel    = document.getElementById("destinationLabel");
 
 // Track streaming state
@@ -2115,8 +2113,6 @@ function updateConnectionInfo(protocol, ip) {
   if (protocol === "rtsp") {
     connectionInfoBox.style.display = "block";
     destinationRow.style.display = "none";
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "none";
-    if (youtubeKeyHint) youtubeKeyHint.style.display = "none";
     connectionUrlEl.textContent = `rtsp://${resolvedIP}:8554/${rtspSuffix}`;
     connectionInfoExtra.innerHTML = waiting ? waitingNote :
       `<span style="color:rgba(255,255,255,0.45);font-size:10px">` +
@@ -2126,57 +2122,17 @@ function updateConnectionInfo(protocol, ip) {
   } else if (protocol === "srt") {
     connectionInfoBox.style.display = "block";
     destinationRow.style.display = "none";
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "none";
-    if (youtubeKeyHint) youtubeKeyHint.style.display = "none";
     connectionUrlEl.textContent = `srt://${resolvedIP}:${srtPort}`;
     connectionInfoExtra.innerHTML = waiting ? waitingNote :
       `<span style="color:rgba(255,255,255,0.45);font-size:10px">` +
       `Listener mode — clients connect directly to this device` +
       `</span>`;
-  } else if (protocol === "youtube") {
-    // YouTube Live — separate Stream URL + Stream Key fields, combined on stream start
-    connectionInfoBox.style.display = "none";
-    destinationRow.style.display = "";
-    if (destinationLabel) destinationLabel.textContent = "Stream URL:";
-    if (streamDestination) streamDestination.placeholder = "rtmp://a.rtmp.youtube.com/live2/";
-    // Pre-fill URL only if blank or not already a YouTube ingest URL
-    if (streamDestination && !streamDestination.value.includes("rtmp.youtube.com")) {
-      streamDestination.value = "rtmp://a.rtmp.youtube.com/live2/";
-    }
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "";
-    if (youtubeKeyHint) {
-      youtubeKeyHint.style.display = "";
-      youtubeKeyHint.innerHTML =
-        `Get your stream key from <a href="https://studio.youtube.com" target="_blank" rel="noopener" `
-        + `style="color:rgba(255,100,100,0.6);text-decoration:underline;">YouTube Studio</a>`
-        + ` → Go Live → Stream settings.`;
-    }
-  } else if (protocol === "facebook") {
-    // Facebook Live — same split URL + Key UI as YouTube
-    connectionInfoBox.style.display = "none";
-    destinationRow.style.display = "";
-    if (destinationLabel) destinationLabel.textContent = "Stream URL:";
-    if (streamDestination) streamDestination.placeholder = "rtmps://live-api-s.facebook.com:443/rtmp/";
-    // Pre-fill URL only if blank or not already a Facebook ingest URL
-    if (streamDestination && !streamDestination.value.includes("live-api-s.facebook.com")) {
-      streamDestination.value = "rtmps://live-api-s.facebook.com:443/rtmp/";
-    }
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "";
-    if (youtubeKeyHint) {
-      youtubeKeyHint.style.display = "";
-      youtubeKeyHint.innerHTML =
-        `Get your stream key from <a href="https://www.facebook.com/live/producer" target="_blank" rel="noopener" `
-        + `style="color:rgba(100,149,255,0.8);text-decoration:underline;">Facebook Live Producer</a>`
-        + ` → Go Live → Use Stream Key.`;
-    }
   } else {
     // Generic RTMP push — single destination field, no key row
     connectionInfoBox.style.display = "none";
     destinationRow.style.display = "";
     if (destinationLabel) destinationLabel.textContent = "Destination:";
     if (streamDestination) streamDestination.placeholder = "rtmp://server/live/stream";
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "none";
-    if (youtubeKeyHint) youtubeKeyHint.style.display = "none";
   }
 }
 
@@ -2217,29 +2173,6 @@ if (copyConnectionUrlBtn) {
   });
 }
 
-// Toggle YouTube stream key visibility (password ↔ text)
-if (toggleYoutubeKeyBtn && youtubeStreamKeyInput) {
-  toggleYoutubeKeyBtn.addEventListener("click", () => {
-    const isHidden = youtubeStreamKeyInput.type === "password";
-    youtubeStreamKeyInput.type = isHidden ? "text" : "password";
-    toggleYoutubeKeyBtn.textContent = isHidden ? "🔒" : "👁";
-  });
-}
-
-// Build the combined YouTube RTMP destination from the two separate fields.
-// Strips any trailing slash from the URL then appends "/" + key.
-function buildYoutubeDestination() {
-  const url = streamDestination ? streamDestination.value.trim().replace(/\/+$/, "") : "";
-  const key = youtubeStreamKeyInput ? youtubeStreamKeyInput.value.trim() : "";
-  return key ? `${url}/${key}` : url;
-}
-
-// Build the combined Facebook RTMP destination (Stream URL + "/" + Stream Key).
-function buildFacebookDestination() {
-  const url = streamDestination ? streamDestination.value.trim().replace(/\/+$/, "") : "";
-  const key = youtubeStreamKeyInput ? youtubeStreamKeyInput.value.trim() : "";
-  return key ? `${url}/${key}` : url;
-}
 
 // Initialize connection info box on page load with the default protocol selection
 updateConnectionInfo(streamProtocol.value, deviceLocalIP);
@@ -2284,25 +2217,20 @@ streamProtocol.addEventListener("change", () => {
   const protocol = streamProtocol.value;
   updateConnectionInfo(protocol, deviceLocalIP);
 
-  // H.265 is incompatible with RTMP, YouTube, and Facebook (FLV container only supports H.264)
+  // H.265 is incompatible with RTMP (FLV container only supports H.264)
   const h265Option = streamCodec.querySelector('option[value="h265"]');
-  if (protocol === "rtmp" || protocol === "youtube" || protocol === "facebook") {
+  if (protocol === "rtmp") {
     h265Option.disabled = true;
     if (streamCodec.value === "h265") {
       streamCodec.value = "h264";
       // Sync the custom dropdown label AND option highlight back to H.264
       updateCustomDropdownDisplay(streamCodec);
     }
-    // For YouTube, also nudge bitrate to 4 Mbps (YouTube's recommended setting)
-    if (protocol === "youtube") {
-      streamBitrate.value = "4000000";
-      updateCustomDropdownDisplay(streamBitrate);
-    }
   } else {
     h265Option.disabled = false;
   }
 
-  // Update protocol custom dropdown display (uses innerHTML for data-html options like YouTube)
+  // Update protocol custom dropdown display
   updateCustomDropdownDisplay(streamProtocol);
 
   // A saved config can still hold an Output Mode this plan no longer includes,
@@ -2323,17 +2251,10 @@ startStreamBtn.addEventListener("click", async () => {
   // Parse "1920x1080" → { width: 1920, height: 1080 }
   const [resW, resH] = (streamResolution.value || "1920x1080").split("x").map((n) => parseInt(n, 10));
 
-  // 'youtube' and 'facebook' are UI aliases — the server only understands 'rtmp'.
-  // In both modes the full RTMP destination is built by joining the Stream URL
-  // field and the Stream Key field; for all other modes use the destination as-is.
-  const effectiveProtocol =
-    (streamProtocol.value === "youtube" || streamProtocol.value === "facebook")
-      ? "rtmp"
-      : streamProtocol.value;
-  const effectiveDestination =
-    streamProtocol.value === "youtube"   ? buildYoutubeDestination()  :
-    streamProtocol.value === "facebook"  ? buildFacebookDestination() :
-    streamDestination.value;
+  // YouTube and Facebook are set up under Stream Destinations (restreamed by
+  // DigitalPool), so Output Mode only holds the manual choices.
+  const effectiveProtocol = streamProtocol.value;
+  const effectiveDestination = streamDestination.value;
 
   if (isRestart) {
     console.log("Restarting stream...");
@@ -2665,42 +2586,6 @@ createCustomDropdown(titleBackground);
 createCustomDropdown(timestampColor);
 createCustomDropdown(timestampBackground);
 
-// Inject YouTube logo into the protocol dropdown option before the custom
-// dropdown is built. Using JS avoids messy HTML-encoding in the attribute.
-(function () {
-  const ytOpt = streamProtocol && streamProtocol.querySelector('option[value="youtube"]');
-  if (!ytOpt) return;
-  // em-based dimensions so the logo scales with whatever font-size CSS sets
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" `
-    + `style="width:1.6em;height:1.1em;flex-shrink:0;vertical-align:middle;">`
-    + `<path fill="#FF0000" d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136`
-    + `C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0`
-    + ` .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122`
-    + ` 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0`
-    + ` 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545`
-    + ` 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>`;
-  ytOpt.dataset.html =
-    `<span style="display:inline-flex;align-items:center;gap:5px;">${svg}YouTube Live</span>`;
-})();
-
-(function () {
-  const fbOpt = streamProtocol && streamProtocol.querySelector('option[value="facebook"]');
-  if (!fbOpt) return;
-  // Facebook "f" logo — blue circle with white f
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" `
-    + `style="width:1.1em;height:1.1em;flex-shrink:0;vertical-align:middle;">`
-    + `<path fill="#1877F2" d="M24 12.073C24 5.405 18.627 0 12 0S0 5.405 0 12.073`
-    + `C0 18.1 4.388 23.094 10.125 24v-8.437H7.078v-3.49h3.047v-2.66`
-    + `c0-3.025 1.791-4.697 4.533-4.697 1.312 0 2.686.236 2.686.236v2.953`
-    + `h-1.514c-1.491 0-1.956.93-1.956 1.884v2.284h3.328l-.532 3.49`
-    + `h-2.796V24C19.612 23.094 24 18.1 24 12.073z"/>`
-    + `<path fill="#fff" d="M16.671 15.563l.532-3.49h-3.328v-2.284`
-    + `c0-.955.465-1.884 1.956-1.884h1.514V4.952s-1.374-.236-2.686-.236`
-    + `c-2.742 0-4.533 1.672-4.533 4.697v2.66H7.078v3.49h3.047V24`
-    + `a12.13 12.13 0 003.75 0v-8.437h2.796z"/></svg>`;
-  fbOpt.dataset.html =
-    `<span style="display:inline-flex;align-items:center;gap:5px;">${svg}Facebook Live</span>`;
-})();
 
 // Stream control dropdowns
 createCustomDropdown(streamProtocol);
@@ -4667,47 +4552,15 @@ async function loadStreamConfig() {
     if (data.success && data.config) {
       console.log("📡 Loaded stream config:", data.config);
 
-      // Update UI with saved settings.
-      // Detect YouTube/Facebook mode: the server normalises both → 'rtmp' in startStream,
-      // so after the first stream the saved protocol is 'rtmp'. Re-detect by URL.
-      const savedProtocol    = data.config.protocol || "rtsp";
+      // Update UI with saved settings. YouTube and Facebook are no longer Output Modes
+      // (they're Stream Destinations, restreamed by DigitalPool): a camera saved in one
+      // of the old modes pushes to the same full URL, so it opens as RTMP Push with it.
+      const savedProtocol    = ["youtube", "facebook"].includes(data.config.protocol) ? "rtmp" : (data.config.protocol || "rtsp");
       const savedDestination = data.config.destination || "";
-      const isYoutubeMode  = savedProtocol === "youtube" ||
-        (savedProtocol === "rtmp" && savedDestination.includes("rtmp.youtube.com"));
-      const isFacebookMode = savedProtocol === "facebook" ||
-        (savedProtocol === "rtmp" && savedDestination.includes("live-api-s.facebook.com"));
-
-      if (isYoutubeMode) {
-        streamProtocol.value = "youtube";
-      } else if (isFacebookMode) {
-        streamProtocol.value = "facebook";
-      } else {
-        streamProtocol.value = savedProtocol;
-      }
-
-      if (isYoutubeMode && savedDestination) {
-        // Split combined URL back into Stream URL + Stream Key fields.
-        // The key always follows "live2/" in the YouTube ingest URL.
-        const live2idx = savedDestination.indexOf("live2/");
-        if (live2idx !== -1) {
-          streamDestination.value = savedDestination.slice(0, live2idx + 6); // "…/live2/"
-          if (youtubeStreamKeyInput) youtubeStreamKeyInput.value = savedDestination.slice(live2idx + 6);
-        } else {
-          streamDestination.value = savedDestination;
-        }
-      } else if (isFacebookMode && savedDestination) {
-        // Split combined URL back into Stream URL + Stream Key fields.
-        // The key follows "/rtmp/" in the Facebook ingest URL.
-        const rtmpIdx = savedDestination.indexOf("/rtmp/");
-        if (rtmpIdx !== -1) {
-          streamDestination.value = savedDestination.slice(0, rtmpIdx + 6); // "…/rtmp/"
-          if (youtubeStreamKeyInput) youtubeStreamKeyInput.value = savedDestination.slice(rtmpIdx + 6);
-        } else {
-          streamDestination.value = savedDestination;
-        }
-      } else {
-        streamDestination.value = savedDestination;
-      }
+      streamProtocol.value = savedProtocol;
+      streamDestination.value = savedDestination;
+      // Stream Destinations (restream.js) show whether the datacenter gets this camera
+      document.dispatchEvent(new CustomEvent("dp:stream-config-loaded", { detail: { protocol: savedProtocol } }));
       // Best-effort for the moment before applyBitrateOptions() rebuilds the menu;
       // _pendingBitrate is what actually survives, since 30/40 Mbps only exist as
       // options once a high-throughput resolution/framerate is selected.
@@ -4762,9 +4615,9 @@ async function loadStreamConfig() {
 
       updateAudioDeviceRowVisibility();
 
-      // Enforce H.265 restriction on RTMP, YouTube, and Facebook (FLV container only supports H.264)
+      // Enforce H.265 restriction on RTMP (FLV container only supports H.264)
       const h265Option = streamCodec.querySelector('option[value="h265"]');
-      if (isYoutubeMode || isFacebookMode || savedProtocol === "rtmp") {
+      if (savedProtocol === "rtmp") {
         h265Option.disabled = true;
         if (streamCodec.value === "h265") streamCodec.value = "h264";
       } else {

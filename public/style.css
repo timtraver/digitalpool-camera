@@ -2570,3 +2570,193 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   .btn-spinner { animation: none; border-top-color: rgba(255, 255, 255, 0.6); }
 }
+
+/* ── Stream Destinations (restream.js) ───────────────────────────────────────
+   Where the selected camera's matches go: DigitalPool's datacenter, and the
+   YouTube channel and Facebook Page it restreams to, kept on DigitalPool. */
+.restream-panel {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid rgba(18, 199, 255, 0.15);
+  border-radius: 10px;
+  background: rgba(6, 16, 27, 0.55);
+}
+.restream-heading {
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.5);
+}
+.restream-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+}
+.restream-row + .restream-row { border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.restream-row-off { opacity: 0.85; }
+.restream-icon {
+  display: inline-flex;
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  align-items: center;
+  justify-content: center;
+}
+.restream-row-text { flex: 1; min-width: 0; }
+.restream-row-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+}
+.restream-row-detail {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.5);
+  overflow-wrap: anywhere;
+}
+.restream-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+.restream-badge {
+  padding: 1px 7px;
+  border: 1px solid currentColor;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.restream-badge-on { color: #66BB6A; }
+.restream-badge-off { color: rgba(255, 255, 255, 0.45); }
+.restream-badge-warn { color: #F59E0B; }
+.restream-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(18, 199, 255, 0.9);
+  cursor: pointer;
+  text-decoration: none;
+}
+.restream-link:hover { text-decoration: underline; }
+.restream-link:disabled { opacity: 0.45; cursor: default; text-decoration: none; }
+.restream-link-danger { color: #ff6b6b; }
+.restream-link-muted { color: rgba(255, 255, 255, 0.5); }
+.restream-signin {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 8px 44px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid rgba(18, 199, 255, 0.6);
+}
+.restream-code {
+  font-family: monospace;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: rgba(255, 255, 255, 0.95);
+}
+.restream-signin-actions { display: flex; flex-wrap: wrap; gap: 14px; }
+.restream-waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.5);
+}
+.restream-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.2);
+  border-top-color: rgba(18, 199, 255, 0.9);
+  border-radius: 50%;
+  animation: restream-spin 0.9s linear infinite;
+}
+@keyframes restream-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .restream-spinner { animation: none; border-top-color: rgba(255, 255, 255, 0.6); }
+}
+.restream-page {
+  padding: 7px 10px;
+  border: 1px solid rgba(24, 119, 242, 0.35);
+  border-radius: 6px;
+  background: rgba(24, 119, 242, 0.08);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.restream-page:disabled { opacity: 0.5; cursor: default; }
+.restream-form-label {
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.55);
+}
+.restream-input {
+  padding: 6px 8px;
+  border: 1px solid rgba(18, 199, 255, 0.3);
+  border-radius: 5px;
+  background: rgba(6, 16, 27, 0.8);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 13px;
+}
+.restream-textarea { min-height: 60px; resize: vertical; font-family: inherit; }
+.restream-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.restream-chip {
+  padding: 4px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 14px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.restream-chip-on {
+  border-color: rgba(18, 199, 255, 0.8);
+  background: rgba(18, 199, 255, 0.18);
+  color: #fff;
+}
+.restream-form-buttons {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 16px;
+  margin-top: 4px;
+}
+.restream-save {
+  padding: 6px 16px;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(18, 199, 255, 0.85);
+  color: #04121d;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.restream-save:disabled { opacity: 0.5; cursor: default; }
+.restream-note {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.restream-note-ok { background: rgba(102, 187, 106, 0.12); color: #9fd9a2; }
+.restream-note-error, .restream-error { color: #ff8a8a; }
+.restream-note-error { background: rgba(255, 107, 107, 0.1); }

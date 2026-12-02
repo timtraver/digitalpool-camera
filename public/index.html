@@ -574,8 +574,6 @@
                 <option value="rtsp">RTSP Server</option>
                 <option value="srt">SRT Server</option>
                 <option value="rtmp">RTMP Push</option>
-                <option value="youtube">YouTube Live</option>
-                <option value="facebook">Facebook Live</option>
               </select>
             </div>
             <!-- Filled by applyProtocolLocks() when the plan does not include
@@ -595,7 +593,8 @@
               <div id="connectionInfoExtra" class="connection-info-extra"></div>
             </div>
 
-            <!-- Destination field — shown for RTMP Push and YouTube Live modes -->
+            <!-- Destination field — shown for RTMP Push. YouTube and Facebook are set up under
+                 Stream Destinations below, and DigitalPool restreams the camera there. -->
             <div id="destinationRow" class="control-item" style="display: none;">
               <label id="destinationLabel">Destination:</label>
               <input
@@ -614,29 +613,6 @@
                 "
               />
             </div>
-            <!-- Stream Key field — only shown in YouTube Live mode -->
-            <div id="youtubeKeyRow" class="control-item" style="display:none;">
-              <label for="youtubeStreamKey">Stream Key:</label>
-              <input
-                type="password"
-                id="youtubeStreamKey"
-                placeholder="xxxx-xxxx-xxxx-xxxx-xxxx"
-                autocomplete="off"
-                style="
-                  flex: 1;
-                  padding: 5px;
-                  border: 1px solid rgba(18, 199, 255, 0.3);
-                  border-radius: 5px;
-                  background: rgba(6, 16, 27, 0.8);
-                  color: rgba(255, 255, 255, 0.85);
-                  font-family: monospace;
-                  font-size: 12px;
-                "
-              />
-              <button id="toggleYoutubeKey" class="btn-icon-small" title="Show / hide stream key" style="margin-left:4px;">👁</button>
-            </div>
-            <!-- Hint text populated dynamically by updateConnectionInfo() for YouTube / Facebook -->
-            <div id="youtubeKeyHint" style="display:none; font-size:10px; color:rgba(255,255,255,0.38); margin-top:3px; line-height:1.5;"></div>
 
             <div class="control-item">
               <label>Resolution:</label>
@@ -769,6 +745,14 @@
             <div id="streamStatus" class="stream-status-bar status-idle">
               <span id="streamStatusDot" class="status-dot"></span>
               <span id="streamStatusText">⏹ Not Streaming</span>
+            </div>
+
+            <!-- Stream Destinations: where this camera's matches go. Kept on DigitalPool
+                 (the same settings as the app's box screen), filled by restream.js. -->
+            <div id="restreamPanel" class="restream-panel">
+              <div class="restream-heading">Stream Destinations</div>
+              <div id="restreamRows"></div>
+              <div id="restreamNote" class="restream-note" style="display:none"></div>
             </div>
           </div><!-- /.control-group -->
           </div><!-- /.settings-card-body (stream server) -->
@@ -1646,6 +1630,7 @@
 
     <script src="/socket.io/socket.io.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
-    <script src="app.js?v=21"></script>
+    <script src="app.js?v=22"></script>
+    <script src="restream.js?v=1"></script>
   </body>
 </html>

@@ -1093,7 +1093,20 @@ Omitted entirely when the box has no LAN address. It is **not** behind the hando
 that token authenticates a *login*, and a preview stream is not a login. If the preview
 needs protecting, that is a separate decision about MediaMTX, not a reuse of this token.
 
-### 6.13 `dest.*` — YouTube and Facebook from the box
+### 6.13 `dest.*` — YouTube and Facebook from the box (removed 2026-12-01)
+
+> **Removed.** The box no longer holds YouTube or Facebook sign-ins, and `dest.status`,
+> `dest.assign`, `dest.clear`, `dest.youtube.begin` and `dest.facebook.begin` are gone
+> (`destinations.js` too; boot deletes its old `destinations.json`). A camera always
+> streams to DigitalPool's datacenter, which records each match and restreams it to the
+> YouTube channel and Facebook Page connected for that camera. Those are kept on
+> DigitalPool in `venue_devices.youtube_info` / `facebook_info`. The app sets them through
+> the `venueCameraRestream` callable, and the box's admin page sets them through
+> `boxCameraRestream` (`restream.js`, Stream Destinations under the stream status). Neither
+> tells the other over Bluetooth; both read DigitalPool. YouTube Live and Facebook Live
+> are no longer Output Modes either: a stream key can still be pushed with RTMP Push.
+> What follows is the old design, kept for the record.
+
 
 Linking and per-camera assignment are **built** as of 2026-11-16 (`destinations.js`).
 Broadcast creation is not — it waits on the match signal below.
