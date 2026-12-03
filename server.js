@@ -6852,6 +6852,17 @@ const colorToInt = (colorName) => {
  * @param {number} [camIdx=1] Camera index (1 or 2)
  * @returns {string[]} Complete gst-launch-1.0 args
  */
+// The streamConfig keys the idle preview bakes into its text/clock elements.
+// A change to any of them needs a preview rebuild to show (see updateOverlay).
+const TEXT_OVERLAY_KEYS = [
+  "overlayEnabled", "overlayText", "titlePosition", "overlayPosition",
+  "titleFontSize", "titleColor", "titleBackground",
+  "overlayFontSize", "overlayColor", "overlayBackground",
+  "showTimestamp", "timestampPosition", "timestampFormat",
+  "timestampFontSize", "timestampColor", "timestampBackground",
+  "logoPath",
+];
+
 function buildIdlePreviewGstArgs(camIdx = 1) {
   const sc = getSC(camIdx);
   const config = sc.streamConfig;
@@ -7801,6 +7812,7 @@ io.on("connection", (socket) => {
   socket.on("updateOverlay", async (overlayConfig) => {
     const camIdx = parseInt(overlayConfig?.cameraIndex) === 2 ? 2 : 1;
     const sc = getSC(camIdx);
+    const textBefore = Object.fromEntries(TEXT_OVERLAY_KEYS.map((k) => [k, sc.streamConfig[k]]));
     const result = sc.updateOverlay(overlayConfig);
 
     // Also update gameState with overlay configuration for node-graphics-stream.js
@@ -7971,22 +7983,29 @@ io.on("connection", (socket) => {
       fs.writeFileSync('/tmp/graphics-overlay-state.json', JSON.stringify(gameState, null, 2));
     } catch (err) { /* ignore */ }
 
-    // Debounced idle preview restart when overlay changes (per camera)
-    if (!sc.isStreaming && !wantsRemote) {
-      if (camIdx === 2) {
-        clearTimeout(idlePreviewRestartTimer2);
-        idlePreviewRestartTimer2 = setTimeout(async () => {
-          await startPersistentIdlePreview(2);
-          io.emit("refreshIdlePreview", { cameraIndex: 2 });
-        }, 800);
-      } else {
-        clearTimeout(idlePreviewRestartTimer);
-        idlePreviewRestartTimer = setTimeout(async () => {
-          console.log(`📋 Debounce fired — restarting idle preview with updated overlay settings`);
-          await startPersistentIdlePreview(1);
-          io.emit("refreshIdlePreview", { cameraIndex: 1 });
-        }, 800);
-      }
+    // Debounced idle preview rebuild when the title or timestamp changes.
+    //
+    // The idle preview bakes its textoverlay/clockoverlay elements in at build
+    // time — only the web overlay's PNG hot-swaps — so a change to the title,
+    // timestamp or their formatting shows nothing until the preview is rebuilt.
+    // This used to be skipped whenever a web overlay was selected (i.e. on
+    // nearly every box), and it called startPersistentIdlePreview() directly,
+    // which no-ops while another start is in flight. rebuildIdlePreview()
+    // drains that queue first so the rebuild cannot be dropped.
+    const textChanged = TEXT_OVERLAY_KEYS.some(
+      (k) => JSON.stringify(textBefore[k]) !== JSON.stringify(sc.streamConfig[k])
+    );
+    if (!sc.isStreaming && (textChanged || !wantsRemote)) {
+      if (camIdx === 2) clearTimeout(idlePreviewRestartTimer2);
+      else clearTimeout(idlePreviewRestartTimer);
+      const t = setTimeout(() => {
+        if (sc.isStreaming) return;   // a stream took over; its pipeline draws the text
+        rebuildIdlePreview(camIdx, "Title/timestamp settings changed").catch((e) =>
+          console.error(`⚠️  [Cam${camIdx}] Idle preview rebuild failed:`, e.message)
+        );
+      }, 800);
+      if (camIdx === 2) idlePreviewRestartTimer2 = t;
+      else idlePreviewRestartTimer = t;
     }
 
     socket.emit("overlayResult", result);
