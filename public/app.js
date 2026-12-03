@@ -743,29 +743,7 @@ socket.on("cameraConfig", (data) => {
     // Update PTZ hardware state for percentage/step calculations.
     // ptzRanges: { pan_absolute, tilt_absolute, zoom_absolute } each {min, max, step}
     // All values are raw hardware units — no degree conversion needed.
-    if (data.ptzRanges) {
-      if (data.ptzRanges.pan_absolute) {
-        const { min, max, step } = data.ptzRanges.pan_absolute;
-        _panHwStep  = step || 3600;
-        _panHwRange = max - min;
-      }
-      if (data.ptzRanges.tilt_absolute) {
-        const { min, max, step } = data.ptzRanges.tilt_absolute;
-        _tiltHwStep  = step || 3600;
-        _tiltHwRange = max - min;
-      }
-      if (data.ptzRanges.zoom_absolute) {
-        // Drive the zoom slider from the camera's REAL hardware range/step so a
-        // single notch = the smallest zoom change the camera actually makes.
-        applyZoomRange(data.ptzRanges.zoom_absolute);
-      }
-      console.log(
-        `📐 PTZ hw state updated — ` +
-        `pan: range=${_panHwRange} units, step=${_panHwStep} units, fine=${panSmallSteps()}/coarse=${panLargeSteps()} steps | ` +
-        `tilt: range=${_tiltHwRange} units, step=${_tiltHwStep} units, fine=${tiltSmallSteps()}/coarse=${tiltLargeSteps()} steps | ` +
-        `zoom: min=${_zoomHwMin} max=${_zoomHwMax} step=${_zoomHwStep}`
-      );
-    }
+    if (data.ptzRanges) applyPtzRanges(data.ptzRanges);
   }
 });
 
@@ -793,6 +771,43 @@ socket.on("cameraConfigReset", (data) => {
   }
 });
 
+/** Size the PTZ buttons and zoom slider to this camera's ranges/steps. */
+function applyPtzRanges(ptzRanges) {
+  if (ptzRanges.pan_absolute) {
+    // fineStep: an OBSBOT driven through its SDK moves in 0.1 degree steps
+    // instead of V4L2's whole degrees. Moves then carry `unit` so the
+    // server knows which step size these counts are in.
+    const { min, max, step, fineStep } = ptzRanges.pan_absolute;
+    _panHwStep  = fineStep || step || 3600;
+    _panFine    = !!fineStep;
+    _panHwRange = max - min;
+  }
+  if (ptzRanges.tilt_absolute) {
+    const { min, max, step, fineStep } = ptzRanges.tilt_absolute;
+    _tiltHwStep  = fineStep || step || 3600;
+    _tiltFine    = !!fineStep;
+    _tiltHwRange = max - min;
+  }
+  if (ptzRanges.zoom_absolute) {
+    // Drive the zoom slider from the camera's REAL hardware range/step so a
+    // single notch = the smallest zoom change the camera actually makes.
+    applyZoomRange(ptzRanges.zoom_absolute);
+  }
+  console.log(
+    `📐 PTZ hw state updated — ` +
+    `pan: range=${_panHwRange} units, step=${_panHwStep} units, fine=${panSmallSteps()}/coarse=${panLargeSteps()} steps | ` +
+    `tilt: range=${_tiltHwRange} units, step=${_tiltHwStep} units, fine=${tiltSmallSteps()}/coarse=${tiltLargeSteps()} steps | ` +
+    `zoom: min=${_zoomHwMin} max=${_zoomHwMax} step=${_zoomHwStep}`
+  );
+}
+
+// The server pushes fresh ranges when an OBSBOT's fine pan/tilt comes up
+// after the page has loaded.
+socket.on("ptzRanges", (data) => {
+  if ((data?.cameraIndex || 1) !== activeCamIndex || !data.ptzRanges) return;
+  applyPtzRanges(data.ptzRanges);
+});
+
 // ── Pan/Tilt/Zoom Controls ────────────────────────────────────────────────────
 //
 // All movement is expressed in RAW HARDWARE STEPS — the integer multiple of the
@@ -816,6 +831,8 @@ const PTZ_SMALL_PCT = 0.1; // % of full travel per inner-ring / Arrow key press 
 // Defaults are for the OBSBot Tiny 2 Lite: step=3600 units, range ±468000/±324000.
 let _panHwStep   = 3600;   // minimum hardware units per pan step
 let _tiltHwStep  = 3600;   // minimum hardware units per tilt step
+// True when the camera offered a fineStep (OBSBOT via its SDK: 0.1 degree).
+let _panFine = false, _tiltFine = false;
 let _panHwRange  = 936000; // total pan travel in hardware units (max − min)
 let _tiltHwRange = 648000; // total tilt travel in hardware units (max − min)
 
@@ -823,8 +840,10 @@ let _tiltHwRange = 648000; // total tilt travel in hardware units (max − min)
 const _stepsForPct = (range, hwStep, pct) => Math.max(1, Math.round(range * pct / 100 / hwStep));
 
 /** Inner ring / fine: PTZ_SMALL_PCT (0.5%) of full travel. */
-const panSmallSteps  = () => _stepsForPct(_panHwRange,  _panHwStep,  PTZ_SMALL_PCT);
-const tiltSmallSteps = () => _stepsForPct(_tiltHwRange, _tiltHwStep, PTZ_SMALL_PCT);
+// With a fine step on offer, a single press is exactly one of them (0.1 degree
+// on an OBSBOT); holding still accelerates up to the coarse step.
+const panSmallSteps  = () => _panFine  ? 1 : _stepsForPct(_panHwRange,  _panHwStep,  PTZ_SMALL_PCT);
+const tiltSmallSteps = () => _tiltFine ? 1 : _stepsForPct(_tiltHwRange, _tiltHwStep, PTZ_SMALL_PCT);
 
 /** Outer ring / coarse: PTZ_LARGE_PCT (5%) of full travel. */
 const panLargeSteps  = () => _stepsForPct(_panHwRange,  _panHwStep,  PTZ_LARGE_PCT);
@@ -901,7 +920,7 @@ function makePTZButton(id, evt, getSteps, label, getMaxSteps = null) {
   function fire() {
     const steps = currentSteps();
     console.log(`${label}: ${steps} step(s) [tick=${_tick}]`);
-    socket.emit(evt, { steps, cameraIndex: activeCamIndex });
+    socket.emit(evt, { steps, unit: evt === "pan" ? _panHwStep : _tiltHwStep, cameraIndex: activeCamIndex });
     _tick++;
   }
 
@@ -1678,6 +1697,7 @@ let _audioDevicesLoaded = false;
 const flipHorizontalCheckbox = document.getElementById("flipHorizontal");
 const flipVerticalCheckbox   = document.getElementById("flipVertical");
 const panInvertedCheckbox    = document.getElementById("panInverted");
+const tiltInvertedCheckbox   = document.getElementById("tiltInverted");
 
 // Minutes of PTZ inactivity before the camera returns to its saved Home
 // position (0 = off). Lives in streamConfig alongside panInverted.
@@ -2061,7 +2081,7 @@ document.addEventListener("keydown", (e) => {
 
   function fire() {
     const steps = sign * (isLarge ? getLarge() : ptzAccelSteps(_keyTick, getSmall(), getLarge()));
-    socket.emit(evt, { steps, cameraIndex: activeCamIndex });
+    socket.emit(evt, { steps, unit: evt === "pan" ? _panHwStep : _tiltHwStep, cameraIndex: activeCamIndex });
     _keyTick++;
   }
 
@@ -4655,6 +4675,7 @@ async function loadStreamConfig() {
       if (flipHorizontalCheckbox) flipHorizontalCheckbox.checked = data.config.flipHorizontal || false;
       if (flipVerticalCheckbox)   flipVerticalCheckbox.checked   = data.config.flipVertical   || false;
       if (panInvertedCheckbox)    panInvertedCheckbox.checked    = data.config.panInverted    || false;
+      if (tiltInvertedCheckbox)   tiltInvertedCheckbox.checked   = data.config.tiltInverted   || false;
 
       // Auto-home interval (0 = off). `?? 2` rather than `|| 2` so a stored 0
       // survives the reload instead of reverting to the default.
@@ -4678,6 +4699,7 @@ async function saveFlipConfig() {
   const flipHorizontal = flipHorizontalCheckbox ? flipHorizontalCheckbox.checked : false;
   const flipVertical   = flipVerticalCheckbox   ? flipVerticalCheckbox.checked   : false;
   const panInverted    = panInvertedCheckbox    ? panInvertedCheckbox.checked    : false;
+  const tiltInverted   = tiltInvertedCheckbox   ? tiltInvertedCheckbox.checked   : false;
 
   // Show progress feedback immediately — before the network round-trip.
   const previewStatus = document.getElementById("overlayPreviewStatus");
@@ -4690,7 +4712,7 @@ async function saveFlipConfig() {
     const resp = await fetch(`/api/stream/config?cam=${activeCamIndex}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ flipHorizontal, flipVertical, panInverted }),
+      body: JSON.stringify({ flipHorizontal, flipVertical, panInverted, tiltInverted }),
     });
     const result = await resp.json();
     console.log(`🔄 Flip config saved — H=${flipHorizontal} V=${flipVertical}`);
@@ -4731,6 +4753,7 @@ async function saveFlipConfig() {
 if (flipHorizontalCheckbox) flipHorizontalCheckbox.addEventListener("change", saveFlipConfig);
 if (flipVerticalCheckbox)   flipVerticalCheckbox.addEventListener("change", saveFlipConfig);
 if (panInvertedCheckbox)    panInvertedCheckbox.addEventListener("change", saveFlipConfig);
+if (tiltInvertedCheckbox)   tiltInvertedCheckbox.addEventListener("change", saveFlipConfig);
 
 // Save the auto-home interval. Saved on its own rather than through
 // saveFlipConfig() because it touches nothing in the pipeline — no preview

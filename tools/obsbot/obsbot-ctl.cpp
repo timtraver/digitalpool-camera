@@ -11,13 +11,23 @@
 // Usage:
 //   obsbot-ctl status <video-device>
 //   obsbot-ctl apply  <video-device>
+//   obsbot-ctl serve  <video-device>
 //
-// Prints exactly one line starting with "OBSBOT_JSON " (the SDK writes its
-// own debug chatter to stdout too, so callers must look for the prefix).
-// Exit 0 when the command ran (including "no OBSBOT at that device"), 1 on error.
+// status/apply print exactly one line starting with "OBSBOT_JSON " (the SDK
+// writes its own debug chatter to stdout too, so callers must look for the
+// prefix). Exit 0 when the command ran (including "no OBSBOT at that device").
+//
+// serve keeps the camera open for gimbal moves finer than V4L2 allows (V4L2
+// pan/tilt cannot move less than 1 degree; the SDK goes to ~0.1). It prints
+// one OBSBOT_JSON line once the camera is found ({"ready":true,...} or
+// {"ready":false}), then answers each stdin line with one OBSBOT_JSON line:
+//   state                 -> {"ok":true,"yaw":<deg>,"pitch":<deg>}
+//   angle <yaw> <pitch>   -> {"ok":true|false}   (motor degrees, absolute)
+// It exits when stdin closes or the camera is unplugged.
 
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -77,9 +87,44 @@ std::string gesturesJson(std::shared_ptr<Device> d, bool &allOff, bool &readOk) 
 
 }  // namespace
 
+int serve(std::shared_ptr<Device> dev) {
+  const std::string sn = dev->devSn();
+  // Unplugged: leave, and let the app start a fresh server when it is back.
+  Devices::get().setDevChangedCallback([](std::string dev_sn, bool in, void *p) {
+    if (!in && dev_sn == *static_cast<std::string *>(p)) { std::cout << std::flush; std::_Exit(3); }
+  }, const_cast<std::string *>(&sn));
+
+  std::ostringstream ready;
+  ready << "{\"ready\":true,\"model\":\"" << productName(dev->productType()) << "\",\"serial\":\"" << esc(sn) << "\"}";
+  emit(ready.str());
+
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    char cmd[16] = {0};
+    float a = 0, b = 0;
+    int n = std::sscanf(line.c_str(), "%15s %f %f", cmd, &a, &b);
+    std::ostringstream o;
+    if (n >= 1 && std::string(cmd) == "state") {
+      Device::AiGimbalStateInfo st{};
+      bool ok = dev->aiGetGimbalStateR(&st) == RM_RET_OK;
+      o << "{\"ok\":" << (ok ? "true" : "false") << ",\"yaw\":" << st.yaw_motor << ",\"pitch\":" << st.pitch_motor << "}";
+    } else if (n == 3 && std::string(cmd) == "angle") {
+      bool ok = dev->aiSetGimbalMotorAngleR(b, a) == RM_RET_OK;
+      o << "{\"ok\":" << (ok ? "true" : "false") << "}";
+    } else if (n >= 1 && std::string(cmd) == "quit") {
+      break;
+    } else {
+      o << "{\"ok\":false,\"error\":\"bad command\"}";
+    }
+    emit(o.str());
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
-  if (argc != 3 || (std::string(argv[1]) != "status" && std::string(argv[1]) != "apply")) {
-    std::cerr << "usage: obsbot-ctl status|apply <video-device>" << std::endl;
+  if (argc != 3 || (std::string(argv[1]) != "status" && std::string(argv[1]) != "apply" &&
+                    std::string(argv[1]) != "serve")) {
+    std::cerr << "usage: obsbot-ctl status|apply|serve <video-device>" << std::endl;
     return 2;
   }
   const std::string action = argv[1];
@@ -94,6 +139,11 @@ int main(int argc, char **argv) {
       if (realPath(d->videoDevPath()) == want) { dev = d; break; }
     }
     if (!dev) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
+  if (action == "serve") {
+    if (!dev || !managed(dev->productType())) { emit("{\"ready\":false}"); return 0; }
+    return serve(dev);
   }
 
   std::ostringstream o;

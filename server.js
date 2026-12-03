@@ -340,11 +340,20 @@ function getSC(idx)  { return idx === 2 ? streamController2 : streamController; 
  * drive sliders/steps in raw hardware units — zoom included, so its slider moves
  * in the camera's actual zoom increments instead of a forced 0-100 percentage.
  */
-function buildPtzRanges(hwControls) {
+function buildPtzRanges(hwControls, cam = null) {
   const ranges = {};
   for (const name of ["pan_absolute", "tilt_absolute", "zoom_absolute"]) {
     const c = hwControls[name];
     if (c) ranges[name] = { min: c.min, max: c.max, step: c.step };
+  }
+  // An OBSBOT driven through its SDK moves in far smaller steps than V4L2's
+  // (0.1 degree instead of 1). Offered as a separate fineStep so `step` keeps
+  // its meaning for anything that does not know about it; a client that uses
+  // fineStep says so by sending `unit` with each pan/tilt.
+  const fine = cam && typeof cam.finePtzStep === "function" ? cam.finePtzStep() : null;
+  if (fine) {
+    if (ranges.pan_absolute) ranges.pan_absolute.fineStep = fine;
+    if (ranges.tilt_absolute) ranges.tilt_absolute.fineStep = fine;
   }
   return ranges;
 }
@@ -893,7 +902,12 @@ async function bleCameraMove(camIdx, args = {}) {
     const inverted = getSC(camIdx).streamConfig?.panInverted || false;
     await cam.pan(inverted ? -viewSteps : viewSteps);
   }
-  if (tilt) await cam.tilt(tilt * steps);
+  // A camera mounted upside down needs tilt reversed as well as pan; same
+  // flag the web UI's tilt handler honours, so phone and browser agree.
+  if (tilt) {
+    const tiltInverted = getSC(camIdx).streamConfig?.tiltInverted || false;
+    await cam.tilt(tiltInverted ? -tilt * steps : tilt * steps);
+  }
   if (zoom) {
     const hw = (cam.discoveredControls || cam.controls || {}).zoom_absolute || { min: 0, max: 100, step: 1 };
     const current = Number(cam.config?.zoom_absolute ?? hw.min ?? 0);
@@ -5702,7 +5716,7 @@ app.post("/api/camera/source", requireAuth, async (req, res) => {
     // Broadcast reverted camera capabilities to all clients.
     {
       const hwControls = cam.discoveredControls || cam.controls;
-      const ptzRanges = buildPtzRanges(hwControls);
+      const ptzRanges = buildPtzRanges(hwControls, cam);
       const controlRanges = buildControlRanges(hwControls);
       io.emit("cameraConfig", { cameraIndex: camIdx, success: true, config: cam.config, supportedControls: Object.keys(hwControls), ptzRanges, controlRanges, capabilities: resolveCapabilities(camIdx) });
     }
@@ -5743,7 +5757,7 @@ app.post("/api/camera/source", requireAuth, async (req, res) => {
   // page reload.  This mirrors what getCameraConfig emits on demand.
   {
     const hwControls = cam.discoveredControls || cam.controls;
-    const ptzRanges = buildPtzRanges(hwControls);
+    const ptzRanges = buildPtzRanges(hwControls, cam);
     const controlRanges = buildControlRanges(hwControls);
     io.emit("cameraConfig", { cameraIndex: camIdx, success: true, config: cam.config, supportedControls: Object.keys(hwControls), ptzRanges, controlRanges, capabilities: resolveCapabilities(camIdx) });
   }
@@ -5802,7 +5816,7 @@ app.post("/api/camera/reset", async (req, res) => {
   // resetToDefaults re-reads the control set, so re-run the PTZ guess with it.
   await refreshAllDetection(camIdx);
   const hwControls = cam.discoveredControls || cam.controls;
-  const ptzRanges = buildPtzRanges(hwControls);
+  const ptzRanges = buildPtzRanges(hwControls, cam);
   const controlRanges = buildControlRanges(hwControls);
   res.json({
     success: true,
@@ -7544,12 +7558,14 @@ io.on("connection", (socket) => {
   socket.on("pan", async (data) => {
     const camIdx = parseInt(data?.cameraIndex) === 2 ? 2 : 1;
     const { steps } = data;
+    // `unit`: hardware units per step, sent by a UI using fineStep (see buildPtzRanges).
+    const unit = Number(data?.unit) > 0 ? Number(data.unit) : null;
     // Respect panInverted flag — some cameras (e.g. Minrray) have the pan
     // motor wired opposite to the OBSBot convention used by the UI buttons.
     const panInverted = getSC(camIdx).streamConfig?.panInverted || false;
     const effectiveSteps = panInverted ? -steps : steps;
     console.log(`📡 Client ${socket.id} sent pan [Cam${camIdx}]: ${steps} steps${panInverted ? ' (inverted → ' + effectiveSteps + ')' : ''}`);
-    const result = await getCam(camIdx).pan(effectiveSteps);
+    const result = await getCam(camIdx).pan(effectiveSteps, unit);
     armAutoHome(camIdx, "pan");
     socket.emit("controlResult", result);
   });
@@ -7557,8 +7573,13 @@ io.on("connection", (socket) => {
   socket.on("tilt", async (data) => {
     const camIdx = parseInt(data?.cameraIndex) === 2 ? 2 : 1;
     const { steps } = data;
-    console.log(`📡 Client ${socket.id} sent tilt [Cam${camIdx}]: ${steps} steps`);
-    const result = await getCam(camIdx).tilt(steps);
+    const unit = Number(data?.unit) > 0 ? Number(data.unit) : null;
+    // Respect tiltInverted — for a camera mounted upside down (pair it with
+    // Invert Pan and the flips).
+    const tiltInverted = getSC(camIdx).streamConfig?.tiltInverted || false;
+    const effectiveTilt = tiltInverted ? -steps : steps;
+    console.log(`📡 Client ${socket.id} sent tilt [Cam${camIdx}]: ${steps} steps${tiltInverted ? ' (inverted → ' + effectiveTilt + ')' : ''}`);
+    const result = await getCam(camIdx).tilt(effectiveTilt, unit);
     armAutoHome(camIdx, "tilt");
     socket.emit("controlResult", result);
   });
@@ -7593,7 +7614,7 @@ io.on("connection", (socket) => {
 
     // Send the actual hardware min/max/step for pan and tilt so the client can
     // compute step sizes that match this camera's range and minimum motor step.
-    const ptzRanges = buildPtzRanges(hwControls);
+    const ptzRanges = buildPtzRanges(hwControls, cam);
     const controlRanges = buildControlRanges(hwControls);
 
     // Determine whether the camera hardware is actually present so the UI can
@@ -7651,7 +7672,7 @@ io.on("connection", (socket) => {
     // resetToDefaults re-runs discoverControls — include the fresh hardware
     // control set and PTZ ranges so the UI refreshes its dim state too.
     const hwControls = cam.discoveredControls || cam.controls;
-    const ptzRanges = buildPtzRanges(hwControls);
+    const ptzRanges = buildPtzRanges(hwControls, cam);
     const controlRanges = buildControlRanges(hwControls);
     // Broadcast to all clients so other tabs/devices viewing the same camera
     // pick up the refreshed capabilities, mirroring the source-switch handler.
@@ -8321,6 +8342,13 @@ server.listen(PORT, async () => {
   startCameraPresenceMonitor();
   camera.startObsbotWatch();
   camera2.startObsbotWatch();
+  // Fine pan/tilt (OBSBOT SDK) comes up a few seconds after the camera does;
+  // hand an open page the finer step when it does.
+  for (const [idx, cam] of [[1, camera], [2, camera2]]) {
+    cam.onFinePtzReady = () => io.emit("ptzRanges", {
+      cameraIndex: idx, ptzRanges: buildPtzRanges(cam.discoveredControls || cam.controls, cam),
+    });
+  }
   io.emit("refreshIdlePreview");
 
   // Apply camera config and PTZ in the background — doesn't block video
