@@ -153,3 +153,7 @@ tools/overlay-conformance/reference/out/
 # Python bytecode (regenerated on import; a stale copy here just churns commits)
 __pycache__/
 *.pyc
+
+# OBSBOT libdev SDK — licensed to us on application, NOT for a public repo.
+# Kept locally and installed on boxes by deploy, never committed.
+vendor/obsbot-sdk/
