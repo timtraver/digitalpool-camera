@@ -700,7 +700,18 @@ socket.on("cameraConfig", (data) => {
     if (data.cameraPresent) {
       statusElement.textContent = "Connected";
       statusElement.className = "status status-connected";
+      // An OBSBOT is recognised and kept with AI tracking and auto-sleep off.
+      const ob = data.obsbot;
+      if (ob && ob.obsbot) {
+        const s = ob.status || {};
+        statusElement.title = ob.supported
+          ? `${ob.model}: AI tracking ${s.aiMode || "?"}, auto-sleep ${s.autoSleepSecs === 0 ? "never" : (s.autoSleepSecs != null ? s.autoSleepSecs + " s" : "?")}`
+          : `${ob.model} (AI settings not managed on this model)`;
+      } else {
+        statusElement.title = "";
+      }
     } else {
+      statusElement.title = "";
       statusElement.textContent = "No Camera";
       statusElement.className = "status status-disconnected";
     }

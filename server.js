@@ -5133,6 +5133,9 @@ function _pollCameraPresence() {
       state.misses = 0;
       if (state.present === false) {
         console.log(`📷 [Cam${idx}] Camera is back at ${dev}`);
+        // A camera that dropped off USB has power-cycled and may have come
+        // back in its own AI mode. Give the node a moment to settle first.
+        setTimeout(() => getCam(idx).applyObsbotPolicy("apply", "camera reconnected"), 3000);
         alerts.sendAlert({
           eventClass: "camera",
           subject: `Camera ${idx} is back`,
@@ -5618,6 +5621,9 @@ app.post("/api/camera/source", requireAuth, async (req, res) => {
     if (camIdx === 2) cameraFormat2 = fmt; else cameraFormat = fmt;
     sc.captureFormat = fmt;
     console.log(`📹 [Cam${camIdx}] New USB camera: format=${fmt.toUpperCase()}, controls=${Object.keys(cam.discoveredControls || {}).join(", ")}`);
+    // A different camera may be an OBSBOT (or stop being one).
+    cam.obsbot = null;
+    await cam.applyObsbotPolicy("apply", "camera assigned to slot");
     // A different camera means a different PTZ verdict — and a stale "auto"
     // result from the previous device would gate the wrong controls.
     await refreshAllDetection(camIdx);
@@ -7614,6 +7620,9 @@ io.on("connection", (socket) => {
       controlRanges,
       capabilities: resolveCapabilities(camIdx),
       cameraPresent,
+      // { obsbot, model, usbId, supported, status: { aiMode, autoSleepSecs, ... } }
+      // or null before the camera has been checked.
+      obsbot: cam.obsbot,
     });
   });
 
@@ -8310,6 +8319,8 @@ server.listen(PORT, async () => {
   bootComplete = true;
   console.log("🏁 Boot sequence complete — idle preview is live");
   startCameraPresenceMonitor();
+  camera.startObsbotWatch();
+  camera2.startObsbotWatch();
   io.emit("refreshIdlePreview");
 
   // Apply camera config and PTZ in the background — doesn't block video

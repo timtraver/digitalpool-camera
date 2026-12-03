@@ -1,4 +1,4 @@
-const { exec } = require("child_process");
+const { exec, execFile } = require("child_process");
 const { promisify } = require("util");
 const fs = require("fs");
 const path = require("path");
@@ -17,6 +17,16 @@ const path = require("path");
 const _execRaw = promisify(exec);
 const execAsync = (cmd, opts = {}) =>
   _execRaw(cmd, { timeout: 8000, killSignal: "SIGKILL", ...opts });
+
+// OBSBOT vendor controls (AI tracking, auto-sleep) are not V4L2 controls at
+// all — they sit behind a UVC extension unit that v4l2-ctl cannot reach — so a
+// small Python helper talks to it with UVCIOC_CTRL_QUERY. See obsbot-xu.py.
+const OBSBOT_HELPER = path.join(__dirname, "obsbot-xu.py");
+const _execFileRaw = promisify(execFile);
+// Every minute: AI tracking can be switched back on from the camera itself
+// (hand gestures on the Tiny 2 family), and a player at the table waving at
+// the camera is exactly that gesture.
+const OBSBOT_WATCH_MS = 60 * 1000;
 
 class CameraController {
   constructor(device = "/dev/video0", options = {}) {
@@ -41,6 +51,13 @@ class CameraController {
     // Contains the real hardware min/max/default for every control the
     // attached camera actually supports.  null until discovery runs.
     this.discoveredControls = null;
+
+    // What obsbot-xu.py last reported for this camera: null until it has run,
+    // then { obsbot: false } for any other camera, or the OBSBOT's model and
+    // status. See applyObsbotPolicy().
+    this.obsbot = null;
+    this._obsbotWatch = null;
+    this._obsbotBusy = false;
 
     // Camera control definitions based on v4l2-ctl
     // Control names match Orange Pi 5 (mainline kernel 6.11) with OBSBOT Tiny 2 Lite.
@@ -593,6 +610,10 @@ class CameraController {
       // setControl() and applyConfig() can scale values correctly.
       await this.discoverControls(this.device);
 
+      // An OBSBOT is put into our mode every time it is set up: AI tracking
+      // off (now and at power-on) and never auto-sleeping.
+      await this.applyObsbotPolicy("apply", "camera activated");
+
       // Give camera a moment to fully initialize
       await new Promise((resolve) => setTimeout(resolve, 1000));
       return true;
@@ -600,6 +621,65 @@ class CameraController {
       console.error("⚠️  Failed to activate camera:", error.message);
       return false;
     }
+  }
+
+  /**
+   * Put an OBSBOT camera into the mode we stream in.
+   *
+   * action "apply" is the full policy, for boot, a new camera in the slot and
+   * a camera coming back after a USB drop: wake it if asleep, AI tracking off
+   * now and as its power-on mode, auto-sleep never, and no sleeping while
+   * nothing is streaming. "enforce" is the cheap periodic check, which reads
+   * the status block and writes only what has drifted.
+   *
+   * Any other camera is identified once and left alone, as is an OBSBOT model
+   * whose vendor controls have not been verified. Never throws: a camera
+   * setting must not be able to stop the camera from coming up.
+   */
+  async applyObsbotPolicy(action = "apply", reason = "") {
+    if (this._obsbotBusy) return this.obsbot;
+    if (!this.device || !fs.existsSync(this.device)) return this.obsbot;
+    this._obsbotBusy = true;
+    const tag = `[Cam${this.controllerId}]`;
+    try {
+      const { stdout } = await _execFileRaw("python3", [OBSBOT_HELPER, action, this.device], {
+        timeout: 15000, killSignal: "SIGKILL",
+      });
+      const r = JSON.parse(stdout.trim().split("\n").pop());
+      const was = this.obsbot;
+      this.obsbot = { ...r, checkedAt: new Date().toISOString() };
+      if (!r.obsbot) {
+        if (!was || was.obsbot) console.log(`📷 ${tag} Not an OBSBOT (${r.usbId || "unknown USB id"}) — no vendor settings to apply`);
+        return this.obsbot;
+      }
+      if (!r.supported) {
+        if (!was || was.usbId !== r.usbId) console.log(`📷 ${tag} ${r.model} (${r.usbId}) recognised — ${r.note || "vendor settings not verified for this model"}`);
+        return this.obsbot;
+      }
+      const changed = (r.changed || []).join(", ");
+      if (action === "apply" || changed || r.ok === false) {
+        const s = r.status || {};
+        console.log(`🤖 ${tag} ${r.model}: AI tracking ${s.aiMode}, auto-sleep ${s.autoSleepSecs === 0 ? "never" : `${s.autoSleepSecs}s`}` +
+          `${changed ? ` (fixed: ${changed})` : ""}${r.ok === false ? " — ⚠️ NOT in the wanted state" : ""}${reason ? ` [${reason}]` : ""}`);
+      }
+      return this.obsbot;
+    } catch (e) {
+      let detail = e.message;
+      try { detail = JSON.parse(String(e.stdout || "").trim()).error || detail; } catch (_) { /* keep message */ }
+      console.warn(`⚠️  ${tag} OBSBOT ${action} failed: ${detail}`);
+      return this.obsbot;
+    } finally {
+      this._obsbotBusy = false;
+    }
+  }
+
+  /** Re-check an OBSBOT every minute; a no-op for any other camera. */
+  startObsbotWatch() {
+    if (this._obsbotWatch) return;
+    this._obsbotWatch = setInterval(() => {
+      if (this.obsbot && this.obsbot.supported) this.applyObsbotPolicy("enforce");
+    }, OBSBOT_WATCH_MS);
+    if (typeof this._obsbotWatch.unref === "function") this._obsbotWatch.unref();
   }
 
   /**
