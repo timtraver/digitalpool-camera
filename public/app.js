@@ -779,11 +779,13 @@ function applyPtzRanges(ptzRanges) {
     // server knows which step size these counts are in.
     const { min, max, step, fineStep } = ptzRanges.pan_absolute;
     _panHwStep  = fineStep || step || 3600;
+    _panFine    = !!fineStep;
     _panHwRange = max - min;
   }
   if (ptzRanges.tilt_absolute) {
     const { min, max, step, fineStep } = ptzRanges.tilt_absolute;
     _tiltHwStep  = fineStep || step || 3600;
+    _tiltFine    = !!fineStep;
     _tiltHwRange = max - min;
   }
   if (ptzRanges.zoom_absolute) {
@@ -829,6 +831,8 @@ const PTZ_SMALL_PCT = 0.1; // % of full travel per inner-ring / Arrow key press 
 // Defaults are for the OBSBot Tiny 2 Lite: step=3600 units, range ±468000/±324000.
 let _panHwStep   = 3600;   // minimum hardware units per pan step
 let _tiltHwStep  = 3600;   // minimum hardware units per tilt step
+// True when the camera offered a fineStep (OBSBOT via its SDK: 0.1 degree).
+let _panFine = false, _tiltFine = false;
 let _panHwRange  = 936000; // total pan travel in hardware units (max − min)
 let _tiltHwRange = 648000; // total tilt travel in hardware units (max − min)
 
@@ -836,8 +840,10 @@ let _tiltHwRange = 648000; // total tilt travel in hardware units (max − min)
 const _stepsForPct = (range, hwStep, pct) => Math.max(1, Math.round(range * pct / 100 / hwStep));
 
 /** Inner ring / fine: PTZ_SMALL_PCT (0.5%) of full travel. */
-const panSmallSteps  = () => _stepsForPct(_panHwRange,  _panHwStep,  PTZ_SMALL_PCT);
-const tiltSmallSteps = () => _stepsForPct(_tiltHwRange, _tiltHwStep, PTZ_SMALL_PCT);
+// With a fine step on offer, a single press is exactly one of them (0.1 degree
+// on an OBSBOT); holding still accelerates up to the coarse step.
+const panSmallSteps  = () => _panFine  ? 1 : _stepsForPct(_panHwRange,  _panHwStep,  PTZ_SMALL_PCT);
+const tiltSmallSteps = () => _tiltFine ? 1 : _stepsForPct(_tiltHwRange, _tiltHwStep, PTZ_SMALL_PCT);
 
 /** Outer ring / coarse: PTZ_LARGE_PCT (5%) of full travel. */
 const panLargeSteps  = () => _stepsForPct(_panHwRange,  _panHwStep,  PTZ_LARGE_PCT);
