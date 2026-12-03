@@ -893,7 +893,12 @@ async function bleCameraMove(camIdx, args = {}) {
     const inverted = getSC(camIdx).streamConfig?.panInverted || false;
     await cam.pan(inverted ? -viewSteps : viewSteps);
   }
-  if (tilt) await cam.tilt(tilt * steps);
+  // A camera mounted upside down needs tilt reversed as well as pan; same
+  // flag the web UI's tilt handler honours, so phone and browser agree.
+  if (tilt) {
+    const tiltInverted = getSC(camIdx).streamConfig?.tiltInverted || false;
+    await cam.tilt(tiltInverted ? -tilt * steps : tilt * steps);
+  }
   if (zoom) {
     const hw = (cam.discoveredControls || cam.controls || {}).zoom_absolute || { min: 0, max: 100, step: 1 };
     const current = Number(cam.config?.zoom_absolute ?? hw.min ?? 0);
@@ -7557,8 +7562,12 @@ io.on("connection", (socket) => {
   socket.on("tilt", async (data) => {
     const camIdx = parseInt(data?.cameraIndex) === 2 ? 2 : 1;
     const { steps } = data;
-    console.log(`📡 Client ${socket.id} sent tilt [Cam${camIdx}]: ${steps} steps`);
-    const result = await getCam(camIdx).tilt(steps);
+    // Respect tiltInverted — for a camera mounted upside down (pair it with
+    // Invert Pan and the flips).
+    const tiltInverted = getSC(camIdx).streamConfig?.tiltInverted || false;
+    const effectiveTilt = tiltInverted ? -steps : steps;
+    console.log(`📡 Client ${socket.id} sent tilt [Cam${camIdx}]: ${steps} steps${tiltInverted ? ' (inverted → ' + effectiveTilt + ')' : ''}`);
+    const result = await getCam(camIdx).tilt(effectiveTilt);
     armAutoHome(camIdx, "tilt");
     socket.emit("controlResult", result);
   });

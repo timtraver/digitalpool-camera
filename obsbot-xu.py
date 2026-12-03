@@ -30,6 +30,9 @@ Usage:
                                    auto-sleep, no sleeping without a stream
   obsbot-xu.py enforce  <device>   cheap periodic check: re-fix only what has
                                    drifted (AI mode, auto-sleep, asleep)
+  obsbot-xu.py zoom     <device> <0-100>
+                                   set zoom and re-send until the camera has
+                                   really applied it (see zoom_to)
 
 Always prints one JSON object on stdout. Exit 0 on success (including "not an
 OBSBOT", which reports obsbot:false), 1 on error.
@@ -186,6 +189,57 @@ def _wake(fd, timeout=4.0):
     return False
 
 
+V4L2_CID_ZOOM_ABSOLUTE = 0x009A090D
+VIDIOC_S_CTRL = 0xC008561C  # _IOWR('V', 28, struct v4l2_control)
+
+
+def _zoom_now(fd):
+    """The zoom the camera has actually applied, in zoom_absolute units."""
+    b = _xu(fd, SEL_COMMAND, UVC_GET_CUR, bytes(FRAME_LEN))
+    return int.from_bytes(b[0x04:0x06], "little")
+
+
+def _set_zoom(fd, value):
+    fcntl.ioctl(fd, VIDIOC_S_CTRL, (V4L2_CID_ZOOM_ABSOLUTE).to_bytes(4, "little")
+                + int(value).to_bytes(4, "little", signed=True))
+
+
+def zoom_to(fd, target, per_try=2.2):
+    """
+    Set zoom and make sure it lands.
+
+    The Tiny 2 Lite (firmware 6.2.8.1) silently drops some zoom requests — over
+    V4L2 and the vendor SDK alike: the picture does not move, and the status
+    block reports 100. Which request is dropped is not a fixed set of values
+    (0 -> 25 failed three times running, then took on the fourth). The status
+    block's zoom does match the picture (checked against preview frames), so
+    watch it and send again until it arrives; on the third try go via a
+    neighbouring value first, which unsticks the cases a plain resend doesn't.
+    """
+    history = []
+    for attempt in range(1, 5):
+        if attempt == 3:
+            _set_zoom(fd, target + 1 if target < 100 else target - 1)
+            time.sleep(0.6)
+        _set_zoom(fd, target)
+        deadline = time.time() + per_try
+        at_100 = 0
+        z = None
+        while time.time() < deadline:
+            time.sleep(0.15)
+            z = _zoom_now(fd)
+            if z == target:
+                history.append(z)
+                return {"ok": True, "target": target, "final": z, "attempts": attempt, "seen": history}
+            # A dropped request shows up as a steady 100. A real move from 100
+            # downwards leaves 100 within a couple of polls.
+            at_100 = at_100 + 1 if (z == 100 and target != 100) else 0
+            if at_100 >= 4:
+                break
+        history.append(z)
+    return {"ok": False, "target": target, "final": z, "attempts": 4, "seen": history}
+
+
 def _self_test():
     # Golden wake frame captured from hardware (published by cgevans/tiny2).
     want = bytes([0xAA, 0x25, 0xA5, 0x00, 0x0C, 0x00, 0x5F, 0xEF, 0x0A, 0x02,
@@ -249,6 +303,21 @@ def main():
         _self_test()
         print(json.dumps({"selftest": "ok"}))
         return 0
+    if len(sys.argv) == 4 and sys.argv[1] == "zoom":
+        try:
+            info = identify(sys.argv[2])
+            if not info.get("supported"):
+                print(json.dumps({"device": sys.argv[2], "error": "not a supported OBSBOT"}))
+                return 1
+            fd = os.open(sys.argv[2], os.O_RDWR | os.O_NONBLOCK)
+            try:
+                print(json.dumps(zoom_to(fd, max(0, min(100, int(sys.argv[3]))))))
+            finally:
+                os.close(fd)
+            return 0
+        except Exception as e:  # noqa: BLE001
+            print(json.dumps({"device": sys.argv[2], "error": f"{type(e).__name__}: {e}"}))
+            return 1
     if len(sys.argv) != 3 or sys.argv[1] not in ("identify", "status", "apply", "enforce"):
         print(__doc__, file=sys.stderr)
         return 2

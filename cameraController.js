@@ -1045,6 +1045,20 @@ class CameraController {
       // PTZ controls) to the camera's actual hardware range.
       const hwValue = this.translateValue(controlName, requested, hwControl);
 
+      // An OBSBOT silently drops some zoom requests (see obsbot-xu.py
+      // zoom_to): the picture stays put while v4l2 reports the new value. Its
+      // own status block tells the truth, so set it through the helper, which
+      // re-sends until the zoom has really landed. Falls through to plain
+      // v4l2-ctl if the helper cannot run.
+      if (controlName === "zoom_absolute" && this.obsbot && this.obsbot.supported) {
+        const z = await this._obsbotZoom(hwValue);
+        if (z) {
+          if (saveToConfig) { this.config[controlName] = requested; this.saveConfig(); }
+          return { success: !!z.ok, control: controlName, value: requested, hwValue, attempts: z.attempts,
+                   ...(z.ok ? {} : { error: `camera did not reach zoom ${hwValue} (at ${z.final})` }) };
+        }
+      }
+
       const command = `sudo v4l2-ctl -d ${this.device} --set-ctrl=${controlName}=${hwValue}`;
       const note = hwValue !== value ? ` (scaled from ${value})` : '';
       console.log(`    🔧 Executing: ${command}${note}`);
@@ -1249,7 +1263,42 @@ class CameraController {
    *   the smallest zoom change the camera actually supports.
    */
   async zoom(level) {
-    return await this.setControl("zoom_absolute", level);
+    // The slider fires a request for every notch while it is dragged. Run one
+    // at a time and keep only the newest waiting value, so the camera ends at
+    // where the slider stopped instead of whichever of a dozen concurrent
+    // v4l2-ctl processes happened to finish last.
+    this._zoomWanted = level;
+    if (this._zoomRunning) return { success: true, control: "zoom_absolute", value: level, queued: true };
+    this._zoomRunning = true;
+    let result;
+    try {
+      while (this._zoomWanted !== undefined) {
+        const next = this._zoomWanted;
+        this._zoomWanted = undefined;
+        result = await this.setControl("zoom_absolute", next);
+      }
+    } finally {
+      this._zoomRunning = false;
+    }
+    return result;
+  }
+
+  /** Set an OBSBOT's zoom and confirm it landed; null if the helper failed. */
+  async _obsbotZoom(hwValue) {
+    try {
+      const { stdout } = await _execFileRaw("python3", [OBSBOT_HELPER, "zoom", this.device, String(hwValue)], {
+        timeout: 15000, killSignal: "SIGKILL",
+      });
+      const r = JSON.parse(stdout.trim().split("\n").pop());
+      if (r.error) throw new Error(r.error);
+      const tag = `[Cam${this.controllerId}]`;
+      if (!r.ok) console.warn(`⚠️  ${tag} OBSBOT zoom ${hwValue} never landed (camera at ${r.final}, seen ${JSON.stringify(r.seen)})`);
+      else if (r.attempts > 1) console.log(`🔍 ${tag} OBSBOT dropped zoom ${hwValue} — landed on try ${r.attempts}`);
+      return r;
+    } catch (e) {
+      console.warn(`⚠️  [Cam${this.controllerId}] OBSBOT zoom helper failed (${e.message.split("\n")[0]}) — using v4l2-ctl`);
+      return null;
+    }
   }
 
   /**
