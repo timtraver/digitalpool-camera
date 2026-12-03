@@ -154,6 +154,5 @@ tools/overlay-conformance/reference/out/
 __pycache__/
 *.pyc
 
-# OBSBOT libdev SDK — licensed to us on application, NOT for a public repo.
-# Kept locally and installed on boxes by deploy, never committed.
-vendor/obsbot-sdk/
+# obsbot-ctl is built on each box from the committed OBSBOT SDK (tools/obsbot/build.sh).
+vendor/obsbot-sdk/bin/

@@ -1,0 +1,11 @@
+OBSBOT libdev SDK 2.1.0.10 — Linux headers and libraries only.
+
+Included in this repository with OBSBOT's permission (Dec 2026) so that
+every camera box receives it through the normal update. Source: the
+libdev_2.1.0.10.zip OBSBOT supplied (macOS/Windows builds and the sample
+program left out).
+
+Used by tools/obsbot/obsbot-ctl.cpp, which the app builds on the box with
+tools/obsbot/build.sh into bin/ (git-ignored). To upgrade: replace include/
+and linux/*/libdev.so.1.0.0, keep libdev.so -> libdev.so.1 -> libdev.so.1.0.0
+as symlinks, update VERSION; boxes rebuild obsbot-ctl on their own.
