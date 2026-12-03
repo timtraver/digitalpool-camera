@@ -94,7 +94,8 @@
     noteEl.className = `restream-note ${ok ? "restream-note-ok" : "restream-note-error"}`;
     noteEl.style.display = "";
     clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => { noteEl.style.display = "none"; }, 6000);
+    // An error says what to change on the account, which takes longer to read
+    toast.timer = setTimeout(() => { noteEl.style.display = "none"; }, ok ? 6000 : 15000);
   }
 
   // ── signing in ──────────────────────────────────────────────────────────────
