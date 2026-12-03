@@ -137,7 +137,6 @@ class BleBridge {
     this.streamStop = deps.streamStop || null;
     // §6.13. Absent on a box whose server.js does not supply it, which
     // info.commands already told the app.
-    this.destinations = deps.destinations || null;
     // §6.14
     this.cameraMove = deps.cameraMove || null;
     this.cameraHome = deps.cameraHome || null;
@@ -191,16 +190,9 @@ class BleBridge {
       "stream.start":  { scopes: GRANTED, handler: (a) => this.cmdStreamStart(a) },
       "stream.stop":   { scopes: GRANTED, handler: (a) => this.cmdStreamStop(a) },
 
-      // §6.13. Linking a broadcast account, and pointing a camera at one, are
-      // both changes — GRANTED, like wifi.*. `dest.status` is a read, but it
-      // is NOT public: it names the venue's YouTube channel and Facebook page,
-      // which is more than a stranger in the car park should learn by
-      // connecting. That is the one place this differs from stream.status.
-      "dest.status":         { scopes: GRANTED, handler: () => this.cmdDestStatus() },
-      "dest.assign":         { scopes: GRANTED, handler: (a) => this.cmdDestAssign(a) },
-      "dest.clear":          { scopes: GRANTED, handler: (a) => this.cmdDestClear(a) },
-      "dest.youtube.begin":  { scopes: GRANTED, handler: () => this.cmdDestBegin("youtube") },
-      "dest.facebook.begin": { scopes: GRANTED, handler: () => this.cmdDestBegin("facebook") },
+      // §6.13 dest.* is gone: YouTube and Facebook are Stream Destinations kept on
+      // DigitalPool, which the app and the admin page each set through their own
+      // cloud function, with nothing passed over Bluetooth.
 
       // §6.14. Everything that moves a camera is GRANTED. The capability block
       // the app draws its controls from rides on stream.status and stays
@@ -211,8 +203,7 @@ class BleBridge {
       "camera.home.save": { scopes: GRANTED, handler: (a) => this.cmdCameraHomeSave(a) },
 
       // §6.15. Both GRANTED, including the read: `overlay.list` names the
-      // account's own overlays, which follows dest.status rather than
-      // stream.status.
+      // account's own overlays, which is more than stream.status tells a stranger.
       "overlay.list": { scopes: GRANTED, handler: (a) => this.cmdOverlayList(a) },
       "overlay.set":  { scopes: GRANTED, handler: (a) => this.cmdOverlaySet(a) },
 
@@ -976,54 +967,6 @@ class BleBridge {
   cmdOverlaySet(args)  { return this._camera(this.overlaySet, "set an overlay", args); }
   cmdStreamDestinationSet(args) {
     return this._camera(this.streamDestinationSet, "change where a camera streams", args);
-  }
-
-  // ── §6.13 dest.* ─────────────────────────────────────────────────────────
-
-  _destinations() {
-    if (!this.destinations) {
-      throw new BleError("UNKNOWN_COMMAND", "This camera's firmware cannot hold broadcast accounts");
-    }
-    return this.destinations;
-  }
-
-  /**
-   * Destination errors carry wording an operator reads — the app shows
-   * `message` verbatim — so they are passed through rather than replaced.
-   */
-  _destCall(fn) {
-    try {
-      return fn();
-    } catch (err) {
-      throw new BleError(err.bleCode || "INTERNAL", err.message || "That did not work");
-    }
-  }
-
-  async cmdDestStatus() {
-    const d = this._destinations();
-    return this._destCall(() => d.status());
-  }
-
-  async cmdDestAssign(args) {
-    const d = this._destinations();
-    // `kind: null` is "None" and is a legitimate value, so an absent key and
-    // an explicit null must mean the same thing rather than one being an error.
-    const kind = args && Object.prototype.hasOwnProperty.call(args, "kind") ? args.kind : null;
-    return this._destCall(() => d.assign(args && args.camera, kind));
-  }
-
-  async cmdDestClear(args) {
-    const d = this._destinations();
-    return this._destCall(() => d.clear(args && args.kind));
-  }
-
-  async cmdDestBegin(kind) {
-    const d = this._destinations();
-    try {
-      return await d.begin(kind);
-    } catch (err) {
-      throw new BleError(err.bleCode || "DEST_LINK_FAILED", err.message || "The sign-in could not be started");
-    }
   }
 
   async cmdWebLink() {

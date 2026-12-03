@@ -22,7 +22,7 @@ const WifiManager = require("./wifiManager");
 const BleBridge   = require("./bleBridge");
 const authManager = require("./authManager");
 const { RecordingManager, safeRecordingName } = require("./recordingManager");
-const destinations = require("./destinations");
+const { registerRestreamRoutes, removeLegacyAccounts } = require("./restream");
 const { StreamAudience } = require("./streamAudience");
 const { AlertMailer } = require("./alertMailer");
 const { callDigitalPoolFunction } = require("./digitalpoolApi");
@@ -420,7 +420,6 @@ if ((process.env.ONBOARDING_MODE || "auto") !== "hotspot") {
     cameraHomeSave:      (camIdx) => bleCameraHomeSave(camIdx),
     overlayList:         (camIdx, args) => bleOverlayList(camIdx, args),
     overlaySet:          (camIdx, args) => bleOverlaySet(camIdx, args),
-    destinations,
     wifiManager,
     log: (...args) => console.log("🔵 BLE:", ...args),
   });
@@ -1477,19 +1476,6 @@ async function bleStreamDestinationSet(camIdx, args = {}) {
   }
 
   sc.updateConfig({ protocol, destination, destinationLabel: label });
-
-  // One destination per camera. A key the phone set replaces whatever
-  // dest.assign pointed this camera at — otherwise the box holds two answers
-  // to "where does this go" and picks one at broadcast time.
-  try {
-    const assigned = destinations.status().cameras[camIdx];
-    if (assigned) {
-      destinations.assign(camIdx, null);
-      console.log(`📺 [Cam${camIdx}] Cleared ${assigned} assignment — the phone set a destination directly`);
-    }
-  } catch (e) {
-    console.warn(`⚠️  [Cam${camIdx}] could not clear dest.assign: ${e.message}`);
-  }
 
   let restarted = false;
   if (wasStreaming && changed) {
@@ -2618,6 +2604,9 @@ async function netbirdGetStatus() {
   return { ip, connected, raw: nb };
 }
 
+// Stream Destinations (YouTube, Facebook) for the admin page, kept on DigitalPool: restream.js
+registerRestreamRoutes(app, { requireAdmin, json: express.json(), loadRemoteConfig, getPrimaryMac });
+
 app.get("/api/remote/status", requireAdmin, async (req, res) => {
   try {
     // netbird status --json gives us everything we need
@@ -3081,16 +3070,8 @@ async function wipeDeviceLocally({ reason = "deregistered" } = {}) {
   // so the next registration decides the entitlement from scratch.
   subscriptionManager.clear();
 
-  // Likewise the linked YouTube / Facebook accounts (§6.13). These are the
-  // one thing on a deregistered box that could still DO something to the
-  // previous owner: a refresh token here broadcasts to their channel. A box
-  // sold on, returned, or moved between venues must not arrive holding it.
-  try {
-    destinations.clearAll();
-    log.push("✅ Linked broadcast accounts cleared");
-  } catch (e) {
-    log.push(`⚠️ Could not clear broadcast accounts: ${e.message}`);
-  }
+  // The box holds no YouTube or Facebook sign-ins: Stream Destinations are kept on
+  // DigitalPool, per camera, and go with the camera's registration.
 
   // Tell the BLE advertisement immediately rather than waiting for its
   // 15-second refresh. The app decides which list a box belongs in from the
@@ -8109,7 +8090,11 @@ server.listen(PORT, async () => {
     // "all readers disconnected" / "reader disconnected" / "shutdown" are how a
     // recording is SUPPOSED to end. Anything else ended it against our wishes —
     // ffmpeg dying mid-match, or the disk filling up.
-    const expected = /readers? disconnected|shutdown|disabled|manual/i.test(rec.reason || "");
+    //
+    // A split ("split at 60 min", "split manually") is also one of ours: the
+    // recorder closes the file on purpose and opens the next in the same
+    // breath, so there is nothing to tell anyone about.
+    const expected = /readers? disconnected|shutdown|disabled|manual|^split\b/i.test(rec.reason || "");
     if (expected) return;
     const gb = (rec.bytes / 1073741824).toFixed(2);
     alerts.sendAlert({
@@ -8137,7 +8122,8 @@ server.listen(PORT, async () => {
   streamAudience.start();
   // Recurring subscription verification (first attempt ~90 s after boot).
   subscriptionManager.start();
-  destinations.init({ log: (...a) => console.log("📺 Destinations:", ...a) });
+  // Stream Destinations are on DigitalPool now: delete the box's old sign-ins, if any
+  removeLegacyAccounts();
   console.log(`Camera device: ${CAMERA_DEVICE}`);
   console.log(`Access the interface at http://localhost:${PORT}`);
 
