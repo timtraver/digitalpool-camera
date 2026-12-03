@@ -788,6 +788,28 @@ function bleHlsPreview(camIdx, present) {
 // repeat. `speed` buys that back.
 const PTZ_SPEED_STEPS = { 1: 2, 2: 6, 3: 15 };
 
+// A camera.move that sends `step_deg` moves that many degrees per call, the
+// app's step size (Ultra fine 0.1, Fine 0.5, Normal 1, Coarse 5). V4L2 counts
+// pan/tilt in arc-seconds, 3600 to the degree, and moves in whole hardware
+// steps (3600 on B1B5: 1 degree); an OBSBOT driven through its SDK moves in
+// finePtzStep() units (360: 0.1 degree), so only it can do less than 1 degree.
+// A step smaller than the camera can move is one of its own steps. Holding a
+// button repeats at the chosen size, without speeding up. A move without
+// step_deg keeps the speed steps above, for apps from before it.
+const ARCSEC_PER_DEGREE = 3600;
+const PTZ_MAX_STEP_DEG = 45;
+
+/**
+ * Steps for one move of `stepDeg` degrees on an axis: { steps, unit }, unit
+ * being the hardware units per step (passed to pan/tilt as the web page passes it).
+ * @param {{step:number}} ctrl - the axis' hardware control
+ * @param {number|null} fineStep - cam.finePtzStep(): an OBSBOT's SDK step, else null
+ */
+function ptzDegreeSteps(ctrl, fineStep, stepDeg) {
+  const unit = fineStep || ctrl.step || ARCSEC_PER_DEGREE;
+  return { steps: Math.max(1, Math.round((stepDeg * ARCSEC_PER_DEGREE) / unit)), unit };
+}
+
 /**
  * What this camera can actually be told to do, per axis.
  *
@@ -827,6 +849,8 @@ function blePtzCapability(camIdx) {
     // zoom: false for a control that works.
     zoom: !!hw.zoom_absolute,
     focus: !!hw.focus_absolute && resolveCapability(camIdx, "focus").supported,
+    // Pan/tilt in steps under a degree (an OBSBOT through its SDK), for camera.move's step_deg
+    fine: !ptzOff && (!!hw.pan_absolute || !!hw.tilt_absolute) && typeof cam.finePtzStep === "function" && !!cam.finePtzStep(),
     confident,
   };
 }
@@ -872,6 +896,9 @@ async function bleCameraMove(camIdx, args = {}) {
   const speedRaw = Number(args.speed);
   const speed = PTZ_SPEED_STEPS[speedRaw] ? speedRaw : 2;
   const steps = PTZ_SPEED_STEPS[speed];
+  // The app's step size in degrees (see ptzDegreeSteps), when sent
+  const stepDegRaw = args.step_deg == null ? NaN : Number(args.step_deg);
+  const stepDeg = stepDegRaw > 0 ? Math.min(PTZ_MAX_STEP_DEG, stepDegRaw) : null;
 
   if (!pan && !tilt && !zoom) return blePtzPosition(camIdx);   // a no-op, not an error
 
@@ -883,6 +910,10 @@ async function bleCameraMove(camIdx, args = {}) {
   }
 
   const cam = getCam(camIdx);
+  const hwControls = cam.discoveredControls || cam.controls || {};
+  const fineStep = typeof cam.finePtzStep === "function" ? cam.finePtzStep() : null;
+  // { steps, unit } for an axis: the app's step size, or the old speed steps (unit null = hardware step)
+  const sized = (name) => (stepDeg && hwControls[name] ? ptzDegreeSteps(hwControls[name], fineStep, stepDeg) : { steps, unit: null });
   if (pan) {
     // §6.14 defines pan +1 as "the view moves right", which is what the app's
     // right arrow means. This codebase's step sign is the OPPOSITE for pan and
@@ -894,24 +925,28 @@ async function bleCameraMove(camIdx, args = {}) {
     // So a view-right request is a NEGATIVE step count, and passing +1 through
     // unchanged panned left — exactly the reversal reported from the app.
     // Tilt needs no flip and gets none.
-    const viewSteps = -pan * steps;
+    const { steps: panSteps, unit: panUnit } = sized("pan_absolute");
+    const viewSteps = -pan * panSteps;
     // Some cameras have the pan motor wired opposite to that convention. The
     // web UI corrects for it after applying the button's sign, so this must
     // too, in the same order, or the same box would pan one way from the
     // browser and the other from the phone.
     const inverted = getSC(camIdx).streamConfig?.panInverted || false;
-    await cam.pan(inverted ? -viewSteps : viewSteps);
+    await cam.pan(inverted ? -viewSteps : viewSteps, panUnit);
   }
   // A camera mounted upside down needs tilt reversed as well as pan; same
   // flag the web UI's tilt handler honours, so phone and browser agree.
   if (tilt) {
     const tiltInverted = getSC(camIdx).streamConfig?.tiltInverted || false;
-    await cam.tilt(tiltInverted ? -tilt * steps : tilt * steps);
+    const { steps: tiltSteps, unit: tiltUnit } = sized("tilt_absolute");
+    await cam.tilt(tiltInverted ? -tilt * tiltSteps : tilt * tiltSteps, tiltUnit);
   }
   if (zoom) {
-    const hw = (cam.discoveredControls || cam.controls || {}).zoom_absolute || { min: 0, max: 100, step: 1 };
+    const hw = hwControls.zoom_absolute || { min: 0, max: 100, step: 1 };
     const current = Number(cam.config?.zoom_absolute ?? hw.min ?? 0);
-    const next = Math.max(hw.min, Math.min(hw.max, current + zoom * steps * (hw.step || 1)));
+    // Zoom has no degrees: one of the camera's own steps per degree of the step size, at least one
+    const zoomSteps = stepDeg ? Math.max(1, Math.round(stepDeg)) : steps;
+    const next = Math.max(hw.min, Math.min(hw.max, current + zoom * zoomSteps * (hw.step || 1)));
     if (next !== current) await cam.zoom(next);
   }
   // Same as every other PTZ entry point: a camera that was moved should come

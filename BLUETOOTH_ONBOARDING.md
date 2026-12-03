@@ -1253,7 +1253,7 @@ it is `pan: false` with `confident: true`.
 #### `camera.move` — repeat to continue, not start/stop
 
 ```
-camera.move { camera: 1|2, pan: -1|0|1, tilt: -1|0|1, zoom: -1|0|1, speed?: 1|2|3 }
+camera.move { camera: 1|2, pan: -1|0|1, tilt: -1|0|1, zoom: -1|0|1, step_deg?: number, speed?: 1|2|3 }
   → { camera, pan, tilt, zoom }   the position after the move
 ```
 
@@ -1286,6 +1286,21 @@ need not be sent, because stopping is what happens when the repeats stop.
 | 1 | 2 | ~39 s |
 | 2 (default) | 6 | ~13 s |
 | 3 | 15 | ~5 s |
+
+**`step_deg` (added 2026-12-03) replaces `speed`** for an app that sends it: how far one
+call moves, in degrees, from the app's step-size menu (Ultra fine 0.1, Fine 0.5, Normal 1,
+Coarse 5; at most 45). Holding a button repeats at that size, without speeding up.
+
+- V4L2 counts pan/tilt in arc-seconds (3600 to the degree) and moves in whole hardware
+  steps: 3600 on B1B5, so 1 degree. An OBSBOT driven through its SDK moves in
+  `finePtzStep()` units, 360 or 0.1 degree, so only it can move less than a degree.
+- A step smaller than the camera can move is one of its own steps (`server.js`
+  `ptzDegreeSteps`).
+- Zoom has no degrees: one zoom step per degree of the step size, at least one.
+- `stream.status` reports `ptz.fine: true` for a camera that can move less than a degree,
+  so the app offers Ultra fine and Fine only there.
+
+A move without `step_deg` keeps the `speed` table above, for apps from before it.
 
 The box deliberately does **not** use `pan_speed`/`zoom_continuous` even where they exist
 (B1B5 has all three). Those are rate controls: they start motion that continues until
