@@ -743,29 +743,7 @@ socket.on("cameraConfig", (data) => {
     // Update PTZ hardware state for percentage/step calculations.
     // ptzRanges: { pan_absolute, tilt_absolute, zoom_absolute } each {min, max, step}
     // All values are raw hardware units — no degree conversion needed.
-    if (data.ptzRanges) {
-      if (data.ptzRanges.pan_absolute) {
-        const { min, max, step } = data.ptzRanges.pan_absolute;
-        _panHwStep  = step || 3600;
-        _panHwRange = max - min;
-      }
-      if (data.ptzRanges.tilt_absolute) {
-        const { min, max, step } = data.ptzRanges.tilt_absolute;
-        _tiltHwStep  = step || 3600;
-        _tiltHwRange = max - min;
-      }
-      if (data.ptzRanges.zoom_absolute) {
-        // Drive the zoom slider from the camera's REAL hardware range/step so a
-        // single notch = the smallest zoom change the camera actually makes.
-        applyZoomRange(data.ptzRanges.zoom_absolute);
-      }
-      console.log(
-        `📐 PTZ hw state updated — ` +
-        `pan: range=${_panHwRange} units, step=${_panHwStep} units, fine=${panSmallSteps()}/coarse=${panLargeSteps()} steps | ` +
-        `tilt: range=${_tiltHwRange} units, step=${_tiltHwStep} units, fine=${tiltSmallSteps()}/coarse=${tiltLargeSteps()} steps | ` +
-        `zoom: min=${_zoomHwMin} max=${_zoomHwMax} step=${_zoomHwStep}`
-      );
-    }
+    if (data.ptzRanges) applyPtzRanges(data.ptzRanges);
   }
 });
 
@@ -791,6 +769,41 @@ socket.on("cameraConfigReset", (data) => {
     renderHomeState(null);
     alert("All camera settings have been reset to defaults!");
   }
+});
+
+/** Size the PTZ buttons and zoom slider to this camera's ranges/steps. */
+function applyPtzRanges(ptzRanges) {
+  if (ptzRanges.pan_absolute) {
+    // fineStep: an OBSBOT driven through its SDK moves in 0.1 degree steps
+    // instead of V4L2's whole degrees. Moves then carry `unit` so the
+    // server knows which step size these counts are in.
+    const { min, max, step, fineStep } = ptzRanges.pan_absolute;
+    _panHwStep  = fineStep || step || 3600;
+    _panHwRange = max - min;
+  }
+  if (ptzRanges.tilt_absolute) {
+    const { min, max, step, fineStep } = ptzRanges.tilt_absolute;
+    _tiltHwStep  = fineStep || step || 3600;
+    _tiltHwRange = max - min;
+  }
+  if (ptzRanges.zoom_absolute) {
+    // Drive the zoom slider from the camera's REAL hardware range/step so a
+    // single notch = the smallest zoom change the camera actually makes.
+    applyZoomRange(ptzRanges.zoom_absolute);
+  }
+  console.log(
+    `📐 PTZ hw state updated — ` +
+    `pan: range=${_panHwRange} units, step=${_panHwStep} units, fine=${panSmallSteps()}/coarse=${panLargeSteps()} steps | ` +
+    `tilt: range=${_tiltHwRange} units, step=${_tiltHwStep} units, fine=${tiltSmallSteps()}/coarse=${tiltLargeSteps()} steps | ` +
+    `zoom: min=${_zoomHwMin} max=${_zoomHwMax} step=${_zoomHwStep}`
+  );
+}
+
+// The server pushes fresh ranges when an OBSBOT's fine pan/tilt comes up
+// after the page has loaded.
+socket.on("ptzRanges", (data) => {
+  if ((data?.cameraIndex || 1) !== activeCamIndex || !data.ptzRanges) return;
+  applyPtzRanges(data.ptzRanges);
 });
 
 // ── Pan/Tilt/Zoom Controls ────────────────────────────────────────────────────
@@ -901,7 +914,7 @@ function makePTZButton(id, evt, getSteps, label, getMaxSteps = null) {
   function fire() {
     const steps = currentSteps();
     console.log(`${label}: ${steps} step(s) [tick=${_tick}]`);
-    socket.emit(evt, { steps, cameraIndex: activeCamIndex });
+    socket.emit(evt, { steps, unit: evt === "pan" ? _panHwStep : _tiltHwStep, cameraIndex: activeCamIndex });
     _tick++;
   }
 
@@ -2062,7 +2075,7 @@ document.addEventListener("keydown", (e) => {
 
   function fire() {
     const steps = sign * (isLarge ? getLarge() : ptzAccelSteps(_keyTick, getSmall(), getLarge()));
-    socket.emit(evt, { steps, cameraIndex: activeCamIndex });
+    socket.emit(evt, { steps, unit: evt === "pan" ? _panHwStep : _tiltHwStep, cameraIndex: activeCamIndex });
     _keyTick++;
   }
 
