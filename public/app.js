@@ -1678,6 +1678,7 @@ let _audioDevicesLoaded = false;
 const flipHorizontalCheckbox = document.getElementById("flipHorizontal");
 const flipVerticalCheckbox   = document.getElementById("flipVertical");
 const panInvertedCheckbox    = document.getElementById("panInverted");
+const tiltInvertedCheckbox   = document.getElementById("tiltInverted");
 
 // Minutes of PTZ inactivity before the camera returns to its saved Home
 // position (0 = off). Lives in streamConfig alongside panInverted.
@@ -4655,6 +4656,7 @@ async function loadStreamConfig() {
       if (flipHorizontalCheckbox) flipHorizontalCheckbox.checked = data.config.flipHorizontal || false;
       if (flipVerticalCheckbox)   flipVerticalCheckbox.checked   = data.config.flipVertical   || false;
       if (panInvertedCheckbox)    panInvertedCheckbox.checked    = data.config.panInverted    || false;
+      if (tiltInvertedCheckbox)   tiltInvertedCheckbox.checked   = data.config.tiltInverted   || false;
 
       // Auto-home interval (0 = off). `?? 2` rather than `|| 2` so a stored 0
       // survives the reload instead of reverting to the default.
@@ -4678,6 +4680,7 @@ async function saveFlipConfig() {
   const flipHorizontal = flipHorizontalCheckbox ? flipHorizontalCheckbox.checked : false;
   const flipVertical   = flipVerticalCheckbox   ? flipVerticalCheckbox.checked   : false;
   const panInverted    = panInvertedCheckbox    ? panInvertedCheckbox.checked    : false;
+  const tiltInverted   = tiltInvertedCheckbox   ? tiltInvertedCheckbox.checked   : false;
 
   // Show progress feedback immediately — before the network round-trip.
   const previewStatus = document.getElementById("overlayPreviewStatus");
@@ -4690,7 +4693,7 @@ async function saveFlipConfig() {
     const resp = await fetch(`/api/stream/config?cam=${activeCamIndex}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ flipHorizontal, flipVertical, panInverted }),
+      body: JSON.stringify({ flipHorizontal, flipVertical, panInverted, tiltInverted }),
     });
     const result = await resp.json();
     console.log(`🔄 Flip config saved — H=${flipHorizontal} V=${flipVertical}`);
@@ -4731,6 +4734,7 @@ async function saveFlipConfig() {
 if (flipHorizontalCheckbox) flipHorizontalCheckbox.addEventListener("change", saveFlipConfig);
 if (flipVerticalCheckbox)   flipVerticalCheckbox.addEventListener("change", saveFlipConfig);
 if (panInvertedCheckbox)    panInvertedCheckbox.addEventListener("change", saveFlipConfig);
+if (tiltInvertedCheckbox)   tiltInvertedCheckbox.addEventListener("change", saveFlipConfig);
 
 // Save the auto-home interval. Saved on its own rather than through
 // saveFlipConfig() because it touches nothing in the pipeline — no preview
