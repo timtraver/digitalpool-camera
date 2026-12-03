@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build obsbot-ctl against the OBSBOT SDK in vendor/obsbot-sdk/ (git-ignored —
-# the SDK is licensed to us and must not go into the public repo).
+# Build obsbot-ctl against the OBSBOT SDK committed in vendor/obsbot-sdk/
+# (included with OBSBOT's permission). Only the built binary, in
+# vendor/obsbot-sdk/bin/, is git-ignored: it is compiled on each box.
 #
 # Expects the SDK laid out as:
 #   vendor/obsbot-sdk/include/dev/devs.hpp

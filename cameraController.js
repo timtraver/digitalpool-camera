@@ -23,7 +23,8 @@ const execAsync = (cmd, opts = {}) =>
 // small Python helper talks to it with UVCIOC_CTRL_QUERY. See obsbot-xu.py.
 const OBSBOT_HELPER = path.join(__dirname, "obsbot-xu.py");
 // Built from tools/obsbot/obsbot-ctl.cpp against the vendor SDK, when the SDK
-// is installed (it is git-ignored — see tools/obsbot/build.sh).
+// is present (committed in vendor/obsbot-sdk; the tool itself is built on the
+// box — see tools/obsbot/build.sh).
 const OBSBOT_SDK_TOOL = path.join(__dirname, "vendor", "obsbot-sdk", "bin", "obsbot-ctl");
 const OBSBOT_SDK_LIB_DIR = path.join(__dirname, "vendor", "obsbot-sdk", "linux");
 const _execFileRaw = promisify(execFile);
@@ -698,14 +699,17 @@ class CameraController {
   /**
    * Run the OBSBOT SDK tool (tools/obsbot/obsbot-ctl.cpp, built into the
    * git-ignored vendor/obsbot-sdk/bin by tools/obsbot/build.sh). Returns its
-   * report, or null when the SDK is not installed on this box or the run
+   * report, or null when the tool cannot be built on this box or the run
    * failed — the caller carries on with what obsbot-xu.py did.
    */
   async _runObsbotSdk() {
-    if (!fs.existsSync(OBSBOT_SDK_TOOL)) {
-      // The SDK was copied onto the box but the tool not built yet (a fresh
-      // copy, or arm64 where nothing is prebuilt): build it once.
-      if (CameraController._obsbotBuildTried || !fs.existsSync(OBSBOT_SDK_LIB_DIR)) return null;
+    if (CameraController._obsbotToolStale()) {
+      // The SDK arrives with the normal update, but the tool is built on the
+      // box: build it the first time, and again whenever an update brings a
+      // newer SDK or a change to obsbot-ctl.cpp. Once per process at most.
+      if (CameraController._obsbotBuildTried || !fs.existsSync(OBSBOT_SDK_LIB_DIR)) {
+        return fs.existsSync(OBSBOT_SDK_TOOL) ? this._execObsbotSdk() : null;
+      }
       CameraController._obsbotBuildTried = true;
       try {
         const { stdout } = await _execFileRaw("bash", [path.join(__dirname, "tools", "obsbot", "build.sh")], {
@@ -717,6 +721,22 @@ class CameraController {
       }
       if (!fs.existsSync(OBSBOT_SDK_TOOL)) return null;
     }
+    return this._execObsbotSdk();
+  }
+
+  /** True when obsbot-ctl is missing or older than the SDK or its source. */
+  static _obsbotToolStale() {
+    const mtime = (p) => { try { return fs.statSync(p).mtimeMs; } catch { return 0; } };
+    const built = mtime(OBSBOT_SDK_TOOL);
+    if (!built) return true;
+    const arch = process.arch === "arm64" ? "arm64" : "x86_64";
+    return [
+      path.join(OBSBOT_SDK_LIB_DIR, `${arch}-release`, "libdev.so.1.0.0"),
+      path.join(__dirname, "tools", "obsbot", "obsbot-ctl.cpp"),
+    ].some((p) => mtime(p) > built);
+  }
+
+  async _execObsbotSdk() {
     try {
       const { stdout } = await _execFileRaw(OBSBOT_SDK_TOOL, ["apply", this.device], {
         timeout: 25000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,

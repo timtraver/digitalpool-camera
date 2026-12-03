@@ -1,11 +1,12 @@
 // obsbot-ctl — put an OBSBOT camera into the mode we stream in, using the
 // vendor's own SDK (libdev).
 //
-// The SDK is licensed to us on application and is NOT in this (public) repo:
-// it lives in vendor/obsbot-sdk/, which is git-ignored, and build.sh in this
-// directory compiles this file against it on the box. Without the SDK the
-// app falls back to obsbot-xu.py, which covers AI tracking and auto-sleep but
-// not the gesture switches — those are only documented here.
+// The SDK is committed in vendor/obsbot-sdk/ (with OBSBOT's permission) and
+// arrives with the normal update; build.sh in this directory compiles this
+// file against it on the box, and the app runs build.sh itself the first time
+// it needs the tool. If the build fails the app falls back to obsbot-xu.py,
+// which covers AI tracking and auto-sleep but not the gesture switches —
+// those are only reachable through the SDK.
 //
 // Usage:
 //   obsbot-ctl status <video-device>
