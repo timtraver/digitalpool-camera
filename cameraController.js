@@ -22,6 +22,10 @@ const execAsync = (cmd, opts = {}) =>
 // all — they sit behind a UVC extension unit that v4l2-ctl cannot reach — so a
 // small Python helper talks to it with UVCIOC_CTRL_QUERY. See obsbot-xu.py.
 const OBSBOT_HELPER = path.join(__dirname, "obsbot-xu.py");
+// Built from tools/obsbot/obsbot-ctl.cpp against the vendor SDK, when the SDK
+// is installed (it is git-ignored — see tools/obsbot/build.sh).
+const OBSBOT_SDK_TOOL = path.join(__dirname, "vendor", "obsbot-sdk", "bin", "obsbot-ctl");
+const OBSBOT_SDK_LIB_DIR = path.join(__dirname, "vendor", "obsbot-sdk", "linux");
 const _execFileRaw = promisify(execFile);
 // Every minute: AI tracking can be switched back on from the camera itself
 // (hand gestures on the Tiny 2 family), and a player at the table waving at
@@ -652,15 +656,33 @@ class CameraController {
         if (!was || was.obsbot) console.log(`📷 ${tag} Not an OBSBOT (${r.usbId || "unknown USB id"}) — no vendor settings to apply`);
         return this.obsbot;
       }
-      if (!r.supported) {
+      // The vendor SDK, where installed, also turns the hand gestures off —
+      // the one setting obsbot-xu.py cannot reach. It is slow (~4 s to find
+      // the camera) and starts its own Bluetooth/mDNS threads, so it runs on
+      // a full apply only, never on the minute-by-minute check. Gestures only
+      // change from OBSBOT's own software or a reset, and a reset shows up
+      // here as a reconnect.
+      const sdk = action === "apply" ? await this._runObsbotSdk() : (was && was.sdk) || null;
+      if (sdk) this.obsbot.sdk = sdk;
+      const sdkManaged = !!(sdk && sdk.found && sdk.managed);
+
+      if (!r.supported && !sdkManaged) {
         if (!was || was.usbId !== r.usbId) console.log(`📷 ${tag} ${r.model} (${r.usbId}) recognised — ${r.note || "vendor settings not verified for this model"}`);
         return this.obsbot;
       }
       const changed = (r.changed || []).join(", ");
       if (action === "apply" || changed || r.ok === false) {
         const s = r.status || {};
-        console.log(`🤖 ${tag} ${r.model}: AI tracking ${s.aiMode}, auto-sleep ${s.autoSleepSecs === 0 ? "never" : `${s.autoSleepSecs}s`}` +
-          `${changed ? ` (fixed: ${changed})` : ""}${r.ok === false ? " — ⚠️ NOT in the wanted state" : ""}${reason ? ` [${reason}]` : ""}`);
+        const g = sdk && sdk.gestures;
+        const gestures = !sdk ? "gestures not managed (no OBSBOT SDK on this box)"
+          : !g ? "gestures unknown"
+          : (g.target || g.zoom || g.dynamicZoom) ? "⚠️ gestures still ON" : "gestures off";
+        const aiPart = r.supported
+          ? `AI tracking ${s.aiMode}, auto-sleep ${s.autoSleepSecs === 0 ? "never" : `${s.autoSleepSecs}s`}`
+          : "AI tracking off, auto-sleep never (via SDK)";
+        console.log(`🤖 ${tag} ${r.model}: ${aiPart}, ${gestures}` +
+          `${changed ? ` (fixed: ${changed})` : ""}${r.ok === false ? " — ⚠️ NOT in the wanted state" : ""}` +
+          `${sdk && sdk.failed && sdk.failed.length ? ` — SDK refused: ${sdk.failed.join(", ")}` : ""}${reason ? ` [${reason}]` : ""}`);
       }
       return this.obsbot;
     } catch (e) {
@@ -670,6 +692,40 @@ class CameraController {
       return this.obsbot;
     } finally {
       this._obsbotBusy = false;
+    }
+  }
+
+  /**
+   * Run the OBSBOT SDK tool (tools/obsbot/obsbot-ctl.cpp, built into the
+   * git-ignored vendor/obsbot-sdk/bin by tools/obsbot/build.sh). Returns its
+   * report, or null when the SDK is not installed on this box or the run
+   * failed — the caller carries on with what obsbot-xu.py did.
+   */
+  async _runObsbotSdk() {
+    if (!fs.existsSync(OBSBOT_SDK_TOOL)) {
+      // The SDK was copied onto the box but the tool not built yet (a fresh
+      // copy, or arm64 where nothing is prebuilt): build it once.
+      if (CameraController._obsbotBuildTried || !fs.existsSync(OBSBOT_SDK_LIB_DIR)) return null;
+      CameraController._obsbotBuildTried = true;
+      try {
+        const { stdout } = await _execFileRaw("bash", [path.join(__dirname, "tools", "obsbot", "build.sh")], {
+          timeout: 120000, killSignal: "SIGKILL",
+        });
+        console.log(`🔧 ${stdout.trim().split("\n").pop()}`);
+      } catch (e) {
+        console.warn(`⚠️  Could not build obsbot-ctl: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
+      }
+      if (!fs.existsSync(OBSBOT_SDK_TOOL)) return null;
+    }
+    try {
+      const { stdout } = await _execFileRaw(OBSBOT_SDK_TOOL, ["apply", this.device], {
+        timeout: 25000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+      });
+      const line = stdout.split("\n").reverse().find((l) => l.startsWith("OBSBOT_JSON "));
+      return line ? JSON.parse(line.slice("OBSBOT_JSON ".length)) : null;
+    } catch (e) {
+      console.warn(`⚠️  [Cam${this.controllerId}] OBSBOT SDK apply failed: ${e.message.split("\n")[0]}`);
+      return null;
     }
   }
 

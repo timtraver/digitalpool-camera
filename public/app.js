@@ -704,8 +704,11 @@ socket.on("cameraConfig", (data) => {
       const ob = data.obsbot;
       if (ob && ob.obsbot) {
         const s = ob.status || {};
-        statusElement.title = ob.supported
-          ? `${ob.model}: AI tracking ${s.aiMode || "?"}, auto-sleep ${s.autoSleepSecs === 0 ? "never" : (s.autoSleepSecs != null ? s.autoSleepSecs + " s" : "?")}`
+        const g = ob.sdk && ob.sdk.gestures;
+        const gestures = !ob.sdk ? "" : !g ? ", gestures unknown"
+          : (g.target || g.zoom || g.dynamicZoom) ? ", gestures ON" : ", gestures off";
+        statusElement.title = ob.supported || (ob.sdk && ob.sdk.managed)
+          ? `${ob.model}: AI tracking ${s.aiMode || "off"}, auto-sleep ${s.autoSleepSecs === 0 || s.autoSleepSecs == null ? "never" : s.autoSleepSecs + " s"}${gestures}`
           : `${ob.model} (AI settings not managed on this model)`;
       } else {
         statusElement.title = "";
