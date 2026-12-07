@@ -71,9 +71,9 @@ function applyProtocolLocks() {
   if (note && noteText) {
     if (selectedProtocolLocked()) {
       noteText.textContent =
-        "⛔ This output mode needs the Advanced Streaming package. Your plan can stream to "
-        + "YouTube, Facebook or your own RTMP destination — switch to one of those, or upgrade "
-        + "at digitalpool.com to stream back to DigitalPool.";
+        "⛔ This output mode needs the Advanced Streaming package. Your plan can push to your own "
+        + "RTMP destination (such as a YouTube or Facebook stream key) — switch to RTMP Push, or "
+        + "upgrade at digitalpool.com to stream back to DigitalPool.";
       note.style.display = "";
     } else if (lockedProtocols.length) {
       noteText.textContent =
@@ -108,7 +108,7 @@ function applyOverlayEntitlement() {
 
 /** What each package means to the operator, in the order the panel lists them. */
 const PLAN_FEATURES = [
-  { key: null, label: "Stream to YouTube, Facebook or your own RTMP destination",
+  { key: null, label: "Push to your own RTMP destination (such as a YouTube or Facebook stream key)",
     detail: "Included with every plan" },
   { key: "datacenter", label: "Stream back to DigitalPool (RTSP / SRT Server output)",
     detail: "Advanced Streaming package" },
@@ -221,10 +221,18 @@ function applySubscriptionStatus(sub) {
   const planRow    = document.getElementById("regStatusSubscription");
   const checkedRow = document.getElementById("regStatusSubChecked");
 
-  if (banner) banner.style.display = subscriptionOk ? "none" : "";
-  if (bannerText && !subscriptionOk)
-    bannerText.textContent = sub.message || "An active DigitalPool subscription is required to stream.";
-  if (badge) badge.style.display = subscriptionOk ? "none" : "";
+  // Streaming no longer requires a subscription (Tim, 2026-11-11), so neither
+  // the banner nor the badge may claim it is blocked — they said "An active
+  // DigitalPool subscription is required to stream", which is now simply
+  // untrue, and a red banner over a camera that streams fine is worse than no
+  // banner at all. What the account HAS is still shown, in the rows below and
+  // in Admin Settings → Subscription, links included.
+  //
+  // Output modes that need the Advanced Streaming package are still locked,
+  // through lockedProtocols/applyProtocolLocks, which carries its own wording.
+  if (banner) banner.style.display = "none";
+  if (badge)  badge.style.display  = "none";
+  if (bannerText) bannerText.textContent = "";
 
   if (planRow) {
     if (sub.active === true) {
@@ -530,6 +538,9 @@ function switchCamera(newIdx) {
     if (_audioDevicesLoaded) loadAudioDevices();
   });
 
+  // Stream Destinations (restream.js) follow the selected camera
+  document.dispatchEvent(new CustomEvent("dp:camera-switched", { detail: { cameraIndex: activeCamIndex } }));
+
   // Refresh the connection info box for the correct camera's paths/ports
   // (loadStreamConfig also calls this after the fetch, but update immediately
   // so the URL box doesn't lag behind while the request is in-flight)
@@ -689,7 +700,21 @@ socket.on("cameraConfig", (data) => {
     if (data.cameraPresent) {
       statusElement.textContent = "Connected";
       statusElement.className = "status status-connected";
+      // An OBSBOT is recognised and kept with AI tracking and auto-sleep off.
+      const ob = data.obsbot;
+      if (ob && ob.obsbot) {
+        const s = ob.status || {};
+        const g = ob.sdk && ob.sdk.gestures;
+        const gestures = !ob.sdk ? "" : !g ? ", gestures unknown"
+          : (g.target || g.zoom || g.dynamicZoom) ? ", gestures ON" : ", gestures off";
+        statusElement.title = ob.supported || (ob.sdk && ob.sdk.managed)
+          ? `${ob.model}: AI tracking ${s.aiMode || "off"}, auto-sleep ${s.autoSleepSecs === 0 || s.autoSleepSecs == null ? "never" : s.autoSleepSecs + " s"}${gestures}`
+          : `${ob.model} (AI settings not managed on this model)`;
+      } else {
+        statusElement.title = "";
+      }
     } else {
+      statusElement.title = "";
       statusElement.textContent = "No Camera";
       statusElement.className = "status status-disconnected";
     }
@@ -718,29 +743,7 @@ socket.on("cameraConfig", (data) => {
     // Update PTZ hardware state for percentage/step calculations.
     // ptzRanges: { pan_absolute, tilt_absolute, zoom_absolute } each {min, max, step}
     // All values are raw hardware units — no degree conversion needed.
-    if (data.ptzRanges) {
-      if (data.ptzRanges.pan_absolute) {
-        const { min, max, step } = data.ptzRanges.pan_absolute;
-        _panHwStep  = step || 3600;
-        _panHwRange = max - min;
-      }
-      if (data.ptzRanges.tilt_absolute) {
-        const { min, max, step } = data.ptzRanges.tilt_absolute;
-        _tiltHwStep  = step || 3600;
-        _tiltHwRange = max - min;
-      }
-      if (data.ptzRanges.zoom_absolute) {
-        // Drive the zoom slider from the camera's REAL hardware range/step so a
-        // single notch = the smallest zoom change the camera actually makes.
-        applyZoomRange(data.ptzRanges.zoom_absolute);
-      }
-      console.log(
-        `📐 PTZ hw state updated — ` +
-        `pan: range=${_panHwRange} units, step=${_panHwStep} units, fine=${panSmallSteps()}/coarse=${panLargeSteps()} steps | ` +
-        `tilt: range=${_tiltHwRange} units, step=${_tiltHwStep} units, fine=${tiltSmallSteps()}/coarse=${tiltLargeSteps()} steps | ` +
-        `zoom: min=${_zoomHwMin} max=${_zoomHwMax} step=${_zoomHwStep}`
-      );
-    }
+    if (data.ptzRanges) applyPtzRanges(data.ptzRanges);
   }
 });
 
@@ -768,6 +771,43 @@ socket.on("cameraConfigReset", (data) => {
   }
 });
 
+/** Size the PTZ buttons and zoom slider to this camera's ranges/steps. */
+function applyPtzRanges(ptzRanges) {
+  if (ptzRanges.pan_absolute) {
+    // fineStep: an OBSBOT driven through its SDK moves in 0.1 degree steps
+    // instead of V4L2's whole degrees. Moves then carry `unit` so the
+    // server knows which step size these counts are in.
+    const { min, max, step, fineStep } = ptzRanges.pan_absolute;
+    _panHwStep  = fineStep || step || 3600;
+    _panFine    = !!fineStep;
+    _panHwRange = max - min;
+  }
+  if (ptzRanges.tilt_absolute) {
+    const { min, max, step, fineStep } = ptzRanges.tilt_absolute;
+    _tiltHwStep  = fineStep || step || 3600;
+    _tiltFine    = !!fineStep;
+    _tiltHwRange = max - min;
+  }
+  if (ptzRanges.zoom_absolute) {
+    // Drive the zoom slider from the camera's REAL hardware range/step so a
+    // single notch = the smallest zoom change the camera actually makes.
+    applyZoomRange(ptzRanges.zoom_absolute);
+  }
+  console.log(
+    `📐 PTZ hw state updated — ` +
+    `pan: range=${_panHwRange} units, step=${_panHwStep} units, fine=${panSmallSteps()}/coarse=${panLargeSteps()} steps | ` +
+    `tilt: range=${_tiltHwRange} units, step=${_tiltHwStep} units, fine=${tiltSmallSteps()}/coarse=${tiltLargeSteps()} steps | ` +
+    `zoom: min=${_zoomHwMin} max=${_zoomHwMax} step=${_zoomHwStep}`
+  );
+}
+
+// The server pushes fresh ranges when an OBSBOT's fine pan/tilt comes up
+// after the page has loaded.
+socket.on("ptzRanges", (data) => {
+  if ((data?.cameraIndex || 1) !== activeCamIndex || !data.ptzRanges) return;
+  applyPtzRanges(data.ptzRanges);
+});
+
 // ── Pan/Tilt/Zoom Controls ────────────────────────────────────────────────────
 //
 // All movement is expressed in RAW HARDWARE STEPS — the integer multiple of the
@@ -791,6 +831,8 @@ const PTZ_SMALL_PCT = 0.1; // % of full travel per inner-ring / Arrow key press 
 // Defaults are for the OBSBot Tiny 2 Lite: step=3600 units, range ±468000/±324000.
 let _panHwStep   = 3600;   // minimum hardware units per pan step
 let _tiltHwStep  = 3600;   // minimum hardware units per tilt step
+// True when the camera offered a fineStep (OBSBOT via its SDK: 0.1 degree).
+let _panFine = false, _tiltFine = false;
 let _panHwRange  = 936000; // total pan travel in hardware units (max − min)
 let _tiltHwRange = 648000; // total tilt travel in hardware units (max − min)
 
@@ -798,8 +840,10 @@ let _tiltHwRange = 648000; // total tilt travel in hardware units (max − min)
 const _stepsForPct = (range, hwStep, pct) => Math.max(1, Math.round(range * pct / 100 / hwStep));
 
 /** Inner ring / fine: PTZ_SMALL_PCT (0.5%) of full travel. */
-const panSmallSteps  = () => _stepsForPct(_panHwRange,  _panHwStep,  PTZ_SMALL_PCT);
-const tiltSmallSteps = () => _stepsForPct(_tiltHwRange, _tiltHwStep, PTZ_SMALL_PCT);
+// With a fine step on offer, a single press is exactly one of them (0.1 degree
+// on an OBSBOT); holding still accelerates up to the coarse step.
+const panSmallSteps  = () => _panFine  ? 1 : _stepsForPct(_panHwRange,  _panHwStep,  PTZ_SMALL_PCT);
+const tiltSmallSteps = () => _tiltFine ? 1 : _stepsForPct(_tiltHwRange, _tiltHwStep, PTZ_SMALL_PCT);
 
 /** Outer ring / coarse: PTZ_LARGE_PCT (5%) of full travel. */
 const panLargeSteps  = () => _stepsForPct(_panHwRange,  _panHwStep,  PTZ_LARGE_PCT);
@@ -876,7 +920,7 @@ function makePTZButton(id, evt, getSteps, label, getMaxSteps = null) {
   function fire() {
     const steps = currentSteps();
     console.log(`${label}: ${steps} step(s) [tick=${_tick}]`);
-    socket.emit(evt, { steps, cameraIndex: activeCamIndex });
+    socket.emit(evt, { steps, unit: evt === "pan" ? _panHwStep : _tiltHwStep, cameraIndex: activeCamIndex });
     _tick++;
   }
 
@@ -1653,6 +1697,7 @@ let _audioDevicesLoaded = false;
 const flipHorizontalCheckbox = document.getElementById("flipHorizontal");
 const flipVerticalCheckbox   = document.getElementById("flipVertical");
 const panInvertedCheckbox    = document.getElementById("panInverted");
+const tiltInvertedCheckbox   = document.getElementById("tiltInverted");
 
 // Minutes of PTZ inactivity before the camera returns to its saved Home
 // position (0 = off). Lives in streamConfig alongside panInverted.
@@ -2036,7 +2081,7 @@ document.addEventListener("keydown", (e) => {
 
   function fire() {
     const steps = sign * (isLarge ? getLarge() : ptzAccelSteps(_keyTick, getSmall(), getLarge()));
-    socket.emit(evt, { steps, cameraIndex: activeCamIndex });
+    socket.emit(evt, { steps, unit: evt === "pan" ? _panHwStep : _tiltHwStep, cameraIndex: activeCamIndex });
     _keyTick++;
   }
 
@@ -2079,11 +2124,6 @@ const connectionInfoExtra = document.getElementById("connectionInfoExtra");
 const destinationRow = document.getElementById("destinationRow");
 const copyConnectionUrlBtn = document.getElementById("copyConnectionUrl");
 
-// YouTube mode UI helpers
-const youtubeKeyRow       = document.getElementById("youtubeKeyRow");
-const youtubeKeyHint      = document.getElementById("youtubeKeyHint");
-const youtubeStreamKeyInput = document.getElementById("youtubeStreamKey");
-const toggleYoutubeKeyBtn = document.getElementById("toggleYoutubeKey");
 const destinationLabel    = document.getElementById("destinationLabel");
 
 // Track streaming state
@@ -2107,8 +2147,6 @@ function updateConnectionInfo(protocol, ip) {
   if (protocol === "rtsp") {
     connectionInfoBox.style.display = "block";
     destinationRow.style.display = "none";
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "none";
-    if (youtubeKeyHint) youtubeKeyHint.style.display = "none";
     connectionUrlEl.textContent = `rtsp://${resolvedIP}:8554/${rtspSuffix}`;
     connectionInfoExtra.innerHTML = waiting ? waitingNote :
       `<span style="color:rgba(255,255,255,0.45);font-size:10px">` +
@@ -2118,57 +2156,17 @@ function updateConnectionInfo(protocol, ip) {
   } else if (protocol === "srt") {
     connectionInfoBox.style.display = "block";
     destinationRow.style.display = "none";
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "none";
-    if (youtubeKeyHint) youtubeKeyHint.style.display = "none";
     connectionUrlEl.textContent = `srt://${resolvedIP}:${srtPort}`;
     connectionInfoExtra.innerHTML = waiting ? waitingNote :
       `<span style="color:rgba(255,255,255,0.45);font-size:10px">` +
       `Listener mode — clients connect directly to this device` +
       `</span>`;
-  } else if (protocol === "youtube") {
-    // YouTube Live — separate Stream URL + Stream Key fields, combined on stream start
-    connectionInfoBox.style.display = "none";
-    destinationRow.style.display = "";
-    if (destinationLabel) destinationLabel.textContent = "Stream URL:";
-    if (streamDestination) streamDestination.placeholder = "rtmp://a.rtmp.youtube.com/live2/";
-    // Pre-fill URL only if blank or not already a YouTube ingest URL
-    if (streamDestination && !streamDestination.value.includes("rtmp.youtube.com")) {
-      streamDestination.value = "rtmp://a.rtmp.youtube.com/live2/";
-    }
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "";
-    if (youtubeKeyHint) {
-      youtubeKeyHint.style.display = "";
-      youtubeKeyHint.innerHTML =
-        `Get your stream key from <a href="https://studio.youtube.com" target="_blank" rel="noopener" `
-        + `style="color:rgba(255,100,100,0.6);text-decoration:underline;">YouTube Studio</a>`
-        + ` → Go Live → Stream settings.`;
-    }
-  } else if (protocol === "facebook") {
-    // Facebook Live — same split URL + Key UI as YouTube
-    connectionInfoBox.style.display = "none";
-    destinationRow.style.display = "";
-    if (destinationLabel) destinationLabel.textContent = "Stream URL:";
-    if (streamDestination) streamDestination.placeholder = "rtmps://live-api-s.facebook.com:443/rtmp/";
-    // Pre-fill URL only if blank or not already a Facebook ingest URL
-    if (streamDestination && !streamDestination.value.includes("live-api-s.facebook.com")) {
-      streamDestination.value = "rtmps://live-api-s.facebook.com:443/rtmp/";
-    }
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "";
-    if (youtubeKeyHint) {
-      youtubeKeyHint.style.display = "";
-      youtubeKeyHint.innerHTML =
-        `Get your stream key from <a href="https://www.facebook.com/live/producer" target="_blank" rel="noopener" `
-        + `style="color:rgba(100,149,255,0.8);text-decoration:underline;">Facebook Live Producer</a>`
-        + ` → Go Live → Use Stream Key.`;
-    }
   } else {
     // Generic RTMP push — single destination field, no key row
     connectionInfoBox.style.display = "none";
     destinationRow.style.display = "";
     if (destinationLabel) destinationLabel.textContent = "Destination:";
     if (streamDestination) streamDestination.placeholder = "rtmp://server/live/stream";
-    if (youtubeKeyRow)  youtubeKeyRow.style.display  = "none";
-    if (youtubeKeyHint) youtubeKeyHint.style.display = "none";
   }
 }
 
@@ -2209,29 +2207,6 @@ if (copyConnectionUrlBtn) {
   });
 }
 
-// Toggle YouTube stream key visibility (password ↔ text)
-if (toggleYoutubeKeyBtn && youtubeStreamKeyInput) {
-  toggleYoutubeKeyBtn.addEventListener("click", () => {
-    const isHidden = youtubeStreamKeyInput.type === "password";
-    youtubeStreamKeyInput.type = isHidden ? "text" : "password";
-    toggleYoutubeKeyBtn.textContent = isHidden ? "🔒" : "👁";
-  });
-}
-
-// Build the combined YouTube RTMP destination from the two separate fields.
-// Strips any trailing slash from the URL then appends "/" + key.
-function buildYoutubeDestination() {
-  const url = streamDestination ? streamDestination.value.trim().replace(/\/+$/, "") : "";
-  const key = youtubeStreamKeyInput ? youtubeStreamKeyInput.value.trim() : "";
-  return key ? `${url}/${key}` : url;
-}
-
-// Build the combined Facebook RTMP destination (Stream URL + "/" + Stream Key).
-function buildFacebookDestination() {
-  const url = streamDestination ? streamDestination.value.trim().replace(/\/+$/, "") : "";
-  const key = youtubeStreamKeyInput ? youtubeStreamKeyInput.value.trim() : "";
-  return key ? `${url}/${key}` : url;
-}
 
 // Initialize connection info box on page load with the default protocol selection
 updateConnectionInfo(streamProtocol.value, deviceLocalIP);
@@ -2276,25 +2251,20 @@ streamProtocol.addEventListener("change", () => {
   const protocol = streamProtocol.value;
   updateConnectionInfo(protocol, deviceLocalIP);
 
-  // H.265 is incompatible with RTMP, YouTube, and Facebook (FLV container only supports H.264)
+  // H.265 is incompatible with RTMP (FLV container only supports H.264)
   const h265Option = streamCodec.querySelector('option[value="h265"]');
-  if (protocol === "rtmp" || protocol === "youtube" || protocol === "facebook") {
+  if (protocol === "rtmp") {
     h265Option.disabled = true;
     if (streamCodec.value === "h265") {
       streamCodec.value = "h264";
       // Sync the custom dropdown label AND option highlight back to H.264
       updateCustomDropdownDisplay(streamCodec);
     }
-    // For YouTube, also nudge bitrate to 4 Mbps (YouTube's recommended setting)
-    if (protocol === "youtube") {
-      streamBitrate.value = "4000000";
-      updateCustomDropdownDisplay(streamBitrate);
-    }
   } else {
     h265Option.disabled = false;
   }
 
-  // Update protocol custom dropdown display (uses innerHTML for data-html options like YouTube)
+  // Update protocol custom dropdown display
   updateCustomDropdownDisplay(streamProtocol);
 
   // A saved config can still hold an Output Mode this plan no longer includes,
@@ -2315,17 +2285,10 @@ startStreamBtn.addEventListener("click", async () => {
   // Parse "1920x1080" → { width: 1920, height: 1080 }
   const [resW, resH] = (streamResolution.value || "1920x1080").split("x").map((n) => parseInt(n, 10));
 
-  // 'youtube' and 'facebook' are UI aliases — the server only understands 'rtmp'.
-  // In both modes the full RTMP destination is built by joining the Stream URL
-  // field and the Stream Key field; for all other modes use the destination as-is.
-  const effectiveProtocol =
-    (streamProtocol.value === "youtube" || streamProtocol.value === "facebook")
-      ? "rtmp"
-      : streamProtocol.value;
-  const effectiveDestination =
-    streamProtocol.value === "youtube"   ? buildYoutubeDestination()  :
-    streamProtocol.value === "facebook"  ? buildFacebookDestination() :
-    streamDestination.value;
+  // YouTube and Facebook are set up under Stream Destinations (restreamed by
+  // DigitalPool), so Output Mode only holds the manual choices.
+  const effectiveProtocol = streamProtocol.value;
+  const effectiveDestination = streamDestination.value;
 
   if (isRestart) {
     console.log("Restarting stream...");
@@ -2657,42 +2620,6 @@ createCustomDropdown(titleBackground);
 createCustomDropdown(timestampColor);
 createCustomDropdown(timestampBackground);
 
-// Inject YouTube logo into the protocol dropdown option before the custom
-// dropdown is built. Using JS avoids messy HTML-encoding in the attribute.
-(function () {
-  const ytOpt = streamProtocol && streamProtocol.querySelector('option[value="youtube"]');
-  if (!ytOpt) return;
-  // em-based dimensions so the logo scales with whatever font-size CSS sets
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" `
-    + `style="width:1.6em;height:1.1em;flex-shrink:0;vertical-align:middle;">`
-    + `<path fill="#FF0000" d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136`
-    + `C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0`
-    + ` .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122`
-    + ` 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0`
-    + ` 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545`
-    + ` 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>`;
-  ytOpt.dataset.html =
-    `<span style="display:inline-flex;align-items:center;gap:5px;">${svg}YouTube Live</span>`;
-})();
-
-(function () {
-  const fbOpt = streamProtocol && streamProtocol.querySelector('option[value="facebook"]');
-  if (!fbOpt) return;
-  // Facebook "f" logo — blue circle with white f
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" `
-    + `style="width:1.1em;height:1.1em;flex-shrink:0;vertical-align:middle;">`
-    + `<path fill="#1877F2" d="M24 12.073C24 5.405 18.627 0 12 0S0 5.405 0 12.073`
-    + `C0 18.1 4.388 23.094 10.125 24v-8.437H7.078v-3.49h3.047v-2.66`
-    + `c0-3.025 1.791-4.697 4.533-4.697 1.312 0 2.686.236 2.686.236v2.953`
-    + `h-1.514c-1.491 0-1.956.93-1.956 1.884v2.284h3.328l-.532 3.49`
-    + `h-2.796V24C19.612 23.094 24 18.1 24 12.073z"/>`
-    + `<path fill="#fff" d="M16.671 15.563l.532-3.49h-3.328v-2.284`
-    + `c0-.955.465-1.884 1.956-1.884h1.514V4.952s-1.374-.236-2.686-.236`
-    + `c-2.742 0-4.533 1.672-4.533 4.697v2.66H7.078v3.49h3.047V24`
-    + `a12.13 12.13 0 003.75 0v-8.437h2.796z"/></svg>`;
-  fbOpt.dataset.html =
-    `<span style="display:inline-flex;align-items:center;gap:5px;">${svg}Facebook Live</span>`;
-})();
 
 // Stream control dropdowns
 createCustomDropdown(streamProtocol);
@@ -4195,10 +4122,15 @@ overlayUrl.addEventListener("keydown", (e) => {
 });
 
 // ── Overlay picker (overlays from the user's DigitalPool account) ────────────
-// The list is account-wide (owner's own + venue-public overlays), so it is
-// fetched once and re-used for both cameras. Selecting an item just sets
-// overlayUrl.value and flows through the existing applyOverlaySettings() path.
+// The list is the owner's own overlays plus the venue's public ones, and it is
+// fetched PER CAMERA: a venue can point each camera at a different tournament
+// table, and the overlay mirrored onto that table comes back in the same
+// answer. `availableOverlaysCam` records which camera the list in hand belongs
+// to, so switching tabs refetches instead of showing the other camera's.
+// Selecting an item just sets overlayUrl.value and flows through the existing
+// applyOverlaySettings() path.
 let availableOverlays = [];
+let availableOverlaysCam = 0;
 
 function populateOverlaySelect() {
   // Rebuild options: — None —, [My Overlays], [Venue Overlays], Custom URL…
@@ -4241,12 +4173,18 @@ function reconcileOverlaySelect() {
 
 async function loadOverlayList(force = false) {
   try {
-    const resp = await fetch(force ? "/api/overlays?refresh=1" : "/api/overlays");
+    const cam = activeCamIndex;
+    const resp = await fetch(`/api/overlays?cam=${cam}${force ? "&refresh=1" : ""}`);
     const data = await resp.json();
+    // The tab may have been switched while this was in flight; a late answer
+    // for the camera no longer on screen must not overwrite the current one.
+    if (cam !== activeCamIndex) return;
     availableOverlays = data.ok && Array.isArray(data.overlays) ? data.overlays : [];
+    availableOverlaysCam = cam;
   } catch (e) {
     console.warn("Could not load overlay list:", e);
     availableOverlays = [];
+    availableOverlaysCam = 0;
   }
   populateOverlaySelect();
   reconcileOverlaySelect();
@@ -4346,7 +4284,10 @@ socket.on("streamStatus", (status) => {
     overlayUrl.value = status.config.overlayUrl || "";
     // If this camera already has remote overlay on, make sure the picker is
     // populated (cache is fine here); otherwise just re-sync the selection.
-    if (remoteOverlayEnabled.checked && availableOverlays.length === 0) {
+    // Refetch when there is no list yet, and also when the one in hand was
+    // fetched for the other camera — the two can differ.
+    if (remoteOverlayEnabled.checked
+        && (availableOverlays.length === 0 || availableOverlaysCam !== activeCamIndex)) {
       loadOverlayList();
     } else {
       reconcileOverlaySelect();
@@ -4645,47 +4586,15 @@ async function loadStreamConfig() {
     if (data.success && data.config) {
       console.log("📡 Loaded stream config:", data.config);
 
-      // Update UI with saved settings.
-      // Detect YouTube/Facebook mode: the server normalises both → 'rtmp' in startStream,
-      // so after the first stream the saved protocol is 'rtmp'. Re-detect by URL.
-      const savedProtocol    = data.config.protocol || "rtsp";
+      // Update UI with saved settings. YouTube and Facebook are no longer Output Modes
+      // (they're Stream Destinations, restreamed by DigitalPool): a camera saved in one
+      // of the old modes pushes to the same full URL, so it opens as RTMP Push with it.
+      const savedProtocol    = ["youtube", "facebook"].includes(data.config.protocol) ? "rtmp" : (data.config.protocol || "rtsp");
       const savedDestination = data.config.destination || "";
-      const isYoutubeMode  = savedProtocol === "youtube" ||
-        (savedProtocol === "rtmp" && savedDestination.includes("rtmp.youtube.com"));
-      const isFacebookMode = savedProtocol === "facebook" ||
-        (savedProtocol === "rtmp" && savedDestination.includes("live-api-s.facebook.com"));
-
-      if (isYoutubeMode) {
-        streamProtocol.value = "youtube";
-      } else if (isFacebookMode) {
-        streamProtocol.value = "facebook";
-      } else {
-        streamProtocol.value = savedProtocol;
-      }
-
-      if (isYoutubeMode && savedDestination) {
-        // Split combined URL back into Stream URL + Stream Key fields.
-        // The key always follows "live2/" in the YouTube ingest URL.
-        const live2idx = savedDestination.indexOf("live2/");
-        if (live2idx !== -1) {
-          streamDestination.value = savedDestination.slice(0, live2idx + 6); // "…/live2/"
-          if (youtubeStreamKeyInput) youtubeStreamKeyInput.value = savedDestination.slice(live2idx + 6);
-        } else {
-          streamDestination.value = savedDestination;
-        }
-      } else if (isFacebookMode && savedDestination) {
-        // Split combined URL back into Stream URL + Stream Key fields.
-        // The key follows "/rtmp/" in the Facebook ingest URL.
-        const rtmpIdx = savedDestination.indexOf("/rtmp/");
-        if (rtmpIdx !== -1) {
-          streamDestination.value = savedDestination.slice(0, rtmpIdx + 6); // "…/rtmp/"
-          if (youtubeStreamKeyInput) youtubeStreamKeyInput.value = savedDestination.slice(rtmpIdx + 6);
-        } else {
-          streamDestination.value = savedDestination;
-        }
-      } else {
-        streamDestination.value = savedDestination;
-      }
+      streamProtocol.value = savedProtocol;
+      streamDestination.value = savedDestination;
+      // Stream Destinations (restream.js) show whether the datacenter gets this camera
+      document.dispatchEvent(new CustomEvent("dp:stream-config-loaded", { detail: { protocol: savedProtocol } }));
       // Best-effort for the moment before applyBitrateOptions() rebuilds the menu;
       // _pendingBitrate is what actually survives, since 30/40 Mbps only exist as
       // options once a high-throughput resolution/framerate is selected.
@@ -4740,9 +4649,9 @@ async function loadStreamConfig() {
 
       updateAudioDeviceRowVisibility();
 
-      // Enforce H.265 restriction on RTMP, YouTube, and Facebook (FLV container only supports H.264)
+      // Enforce H.265 restriction on RTMP (FLV container only supports H.264)
       const h265Option = streamCodec.querySelector('option[value="h265"]');
-      if (isYoutubeMode || isFacebookMode || savedProtocol === "rtmp") {
+      if (savedProtocol === "rtmp") {
         h265Option.disabled = true;
         if (streamCodec.value === "h265") streamCodec.value = "h264";
       } else {
@@ -4766,6 +4675,7 @@ async function loadStreamConfig() {
       if (flipHorizontalCheckbox) flipHorizontalCheckbox.checked = data.config.flipHorizontal || false;
       if (flipVerticalCheckbox)   flipVerticalCheckbox.checked   = data.config.flipVertical   || false;
       if (panInvertedCheckbox)    panInvertedCheckbox.checked    = data.config.panInverted    || false;
+      if (tiltInvertedCheckbox)   tiltInvertedCheckbox.checked   = data.config.tiltInverted   || false;
 
       // Auto-home interval (0 = off). `?? 2` rather than `|| 2` so a stored 0
       // survives the reload instead of reverting to the default.
@@ -4789,6 +4699,7 @@ async function saveFlipConfig() {
   const flipHorizontal = flipHorizontalCheckbox ? flipHorizontalCheckbox.checked : false;
   const flipVertical   = flipVerticalCheckbox   ? flipVerticalCheckbox.checked   : false;
   const panInverted    = panInvertedCheckbox    ? panInvertedCheckbox.checked    : false;
+  const tiltInverted   = tiltInvertedCheckbox   ? tiltInvertedCheckbox.checked   : false;
 
   // Show progress feedback immediately — before the network round-trip.
   const previewStatus = document.getElementById("overlayPreviewStatus");
@@ -4801,7 +4712,7 @@ async function saveFlipConfig() {
     const resp = await fetch(`/api/stream/config?cam=${activeCamIndex}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ flipHorizontal, flipVertical, panInverted }),
+      body: JSON.stringify({ flipHorizontal, flipVertical, panInverted, tiltInverted }),
     });
     const result = await resp.json();
     console.log(`🔄 Flip config saved — H=${flipHorizontal} V=${flipVertical}`);
@@ -4842,6 +4753,7 @@ async function saveFlipConfig() {
 if (flipHorizontalCheckbox) flipHorizontalCheckbox.addEventListener("change", saveFlipConfig);
 if (flipVerticalCheckbox)   flipVerticalCheckbox.addEventListener("change", saveFlipConfig);
 if (panInvertedCheckbox)    panInvertedCheckbox.addEventListener("change", saveFlipConfig);
+if (tiltInvertedCheckbox)   tiltInvertedCheckbox.addEventListener("change", saveFlipConfig);
 
 // Save the auto-home interval. Saved on its own rather than through
 // saveFlipConfig() because it touches nothing in the pipeline — no preview
@@ -5177,6 +5089,25 @@ setInterval(loadDeviceIp, 15000);
       const r = await fetch("/api/wifi/status");
       const d = await r.json();
       if (!d.success) return;
+
+      // The Device Hotspot card is hidden on a camera that has no hotspot —
+      // under BLE onboarding it never raises one, so offering an SSID and
+      // password for it would be offering a setting that does nothing. Shown
+      // only when the device says the hotspot applies, which keeps it working
+      // for boxes still on hotspot onboarding.
+      const hotspotCard = document.getElementById("hotspotCard");
+      if (hotspotCard) {
+        hotspotCard.style.display = d.hotspotAvailable === false ? "none" : "";
+      }
+      // The Ethernet-change warning offers the hotspot as a way back in. On a
+      // camera that has none, that is advice which would strand whoever
+      // follows it — the way back is the DigitalPool app over Bluetooth.
+      const ethHint = document.getElementById("ethFallbackHint");
+      if (ethHint) {
+        if (d.hotspotAvailable === false) {
+          ethHint.textContent = ", or reach the camera from the DigitalPool app over Bluetooth";
+        }
+      }
 
       // AP badge
       const badge = document.getElementById("apBadge");
@@ -5620,8 +5551,21 @@ setInterval(loadDeviceIp, 15000);
     window.location.href = "/login";
   });
 
+  // A session handed over from the mobile app (BLUETOOTH_ONBOARDING.md §9.2)
+  // belongs to a DigitalPool account, not to a local user in users.json. There
+  // is no local password to change, so the Change Password form would post to
+  // /api/users/app/password and fail with "user not found". Hide it, and offer
+  // the header name the app's identity instead of the placeholder username.
+  if (currentUser.via === "app") {
+    const details = document.getElementById("changePasswordDetails");
+    if (details) details.style.display = "none";
+    if (headerUsername && currentUser.displayName) {
+      headerUsername.textContent = `👤 ${currentUser.displayName}`;
+    }
+  }
+
   // Force-password-change banner — show it when forcePasswordChange is set and auto-open admin settings
-  if (currentUser.forcePasswordChange && !currentUser.hotspot) {
+  if (currentUser.forcePasswordChange && !currentUser.hotspot && currentUser.via !== "app") {
     const banner = document.getElementById("forcePasswordBanner");
     if (banner) banner.style.display = "block";
     // Auto-open the Admin Settings card and the Change Password section
@@ -6748,7 +6692,9 @@ setInterval(loadDeviceIp, 15000);
       if (noInternetArea)   noInternetArea.style.display   = "none";
       if (formArea)         formArea.style.display         = "none";
       if (statusArea)       statusArea.style.display       = "";
-      if (regStatusName)  regStatusName.textContent    = data.deviceName  || "—";
+      // Prefer the product spelling (DP-DuoCast-XXXX); fall back to the
+      // hostname on a box whose app predates displayName.
+      if (regStatusName)  regStatusName.textContent    = data.displayName || data.deviceName || "—";
       if (regStatusEmail) regStatusEmail.textContent   = data.ownerEmail  || "—";
       if (regStatusVenue) {
         const vName = data.venueName || "";
@@ -6830,7 +6776,7 @@ setInterval(loadDeviceIp, 15000);
       const r = await fetch("/api/setup/status");
       const d = await r.json();
       // Device name is fixed to this unit's hostname — display only, never editable.
-      if (nameInput  && d.deviceName)  nameInput.textContent = d.deviceName;
+      if (nameInput  && (d.displayName || d.deviceName))  nameInput.textContent = d.displayName || d.deviceName;
       if (emailInput && d.ownerEmail)  emailInput.value      = d.ownerEmail;
       if (d.registered) {
         showRegistered(d);
@@ -6858,7 +6804,7 @@ setInterval(loadDeviceIp, 15000);
       try {
         const r = await fetch("/api/setup/status");
         const d = await r.json();
-        if (nameInput  && d.deviceName) nameInput.textContent = d.deviceName;
+        if (nameInput  && (d.displayName || d.deviceName)) nameInput.textContent = d.displayName || d.deviceName;
         if (emailInput && d.ownerEmail) emailInput.value      = d.ownerEmail;
         if (d.registered) { showRegistered(d); return; }
         showUnregistered(d.hasInternet);
@@ -6911,8 +6857,6 @@ setInterval(loadDeviceIp, 15000);
     function hideVenueSteps() {
       if (venueArea)   venueArea.style.display   = "none";
       if (noVenueArea) noVenueArea.style.display = "none";
-      const noSub = document.getElementById("regNoSubscriptionArea");
-      if (noSub) noSub.style.display = "none";
     }
 
     // Interpret a response from /api/setup/register or /api/setup/register/venue.
@@ -6960,19 +6904,10 @@ setInterval(loadDeviceIp, 15000);
         registerBtn.disabled = false;
         return;
       }
-      // Account verified, but it has no subscription — registration is refused.
-      // Nothing about the camera can fix this, so show the way out: a link to go
-      // and buy a plan, and a retry that needs no retyping.
-      if (d.subscriptionRequired) {
-        hideVenueSteps();
-        const noSub = document.getElementById("regNoSubscriptionArea");
-        if (noSub) noSub.style.display = "";
-        // The block already states the problem in full — repeating the server's
-        // sentence above it just says the same thing twice.
-        if (regMsg) regMsg.textContent = "";
-        registerBtn.disabled = false;
-        return;
-      }
+      // Registering a camera no longer depends on a plan (Tim, 2026-11-11), so
+      // the server never sends subscriptionRequired from the register steps and
+      // the no-subscription block that used to show here has been removed.
+      // Subscription state still governs STREAMING — see streamStartGate().
       // Error
       showRegMsg(`❌ ${d.error || "Registration failed"}`, true);
       registerBtn.disabled = false;
@@ -7036,15 +6971,6 @@ setInterval(loadDeviceIp, 15000);
     }
 
     registerBtn?.addEventListener("click", runRegisterStep1);
-
-    // "I've Subscribed — Try Again": re-runs the very same step, so a plan
-    // bought on a phone a moment ago is picked up without retyping anything.
-    document.getElementById("regSubRetryBtn")?.addEventListener("click", async () => {
-      const btn = document.getElementById("regSubRetryBtn");
-      if (btn) { btn.disabled = true; btn.textContent = "⏳ Checking…"; }
-      await runRegisterStep1();
-      if (btn) { btn.disabled = false; btn.textContent = "✅ I've Subscribed — Try Again"; }
-    });
 
     // Confirm Venue button — step 2 (assign the picked venue)
     venueConfirmBtn?.addEventListener("click", async () => {

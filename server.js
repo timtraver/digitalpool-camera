@@ -19,8 +19,10 @@ const os = require("os");
 const CameraController = require("./cameraController");
 const StreamController = require("./streamController");
 const WifiManager = require("./wifiManager");
+const BleBridge   = require("./bleBridge");
 const authManager = require("./authManager");
 const { RecordingManager, safeRecordingName } = require("./recordingManager");
+const { registerRestreamRoutes, removeLegacyAccounts } = require("./restream");
 const { StreamAudience } = require("./streamAudience");
 const { AlertMailer } = require("./alertMailer");
 const { callDigitalPoolFunction } = require("./digitalpoolApi");
@@ -190,6 +192,9 @@ function requireAuth(req, res, next) {
   if (req.path === "/api/mediamtx/auth") return next();
   // Health-check — used by the update poller to detect when the server is back up
   if (req.path === "/api/status") return next();
+  // Reachability probe — the mobile app asks this before opening the web UI,
+  // which is necessarily before it has a session (§10 step 5).
+  if (req.path === "/api/ping") return next();
 
   if (isHotspotRequest(req))          return next();   // hotspot bypass
   if (req.session && req.session.user) return next();  // logged-in session
@@ -335,11 +340,20 @@ function getSC(idx)  { return idx === 2 ? streamController2 : streamController; 
  * drive sliders/steps in raw hardware units — zoom included, so its slider moves
  * in the camera's actual zoom increments instead of a forced 0-100 percentage.
  */
-function buildPtzRanges(hwControls) {
+function buildPtzRanges(hwControls, cam = null) {
   const ranges = {};
   for (const name of ["pan_absolute", "tilt_absolute", "zoom_absolute"]) {
     const c = hwControls[name];
     if (c) ranges[name] = { min: c.min, max: c.max, step: c.step };
+  }
+  // An OBSBOT driven through its SDK moves in far smaller steps than V4L2's
+  // (0.1 degree instead of 1). Offered as a separate fineStep so `step` keeps
+  // its meaning for anything that does not know about it; a client that uses
+  // fineStep says so by sending `unit` with each pan/tilt.
+  const fine = cam && typeof cam.finePtzStep === "function" ? cam.finePtzStep() : null;
+  if (fine) {
+    if (ranges.pan_absolute) ranges.pan_absolute.fineStep = fine;
+    if (ranges.tilt_absolute) ranges.tilt_absolute.fineStep = fine;
   }
   return ranges;
 }
@@ -381,9 +395,47 @@ function buildControlRanges(hwControls) {
 const wifiManager = new WifiManager();
 wifiManager.startMonitor()
   .then(ok => ok
-    ? console.log("✅ WiFi Manager: hotspot monitor running")
+    ? console.log((process.env.ONBOARDING_MODE || "auto") === "ble"
+        ? "✅ WiFi Manager: running (BLE onboarding — no hotspot)"
+        : "✅ WiFi Manager: hotspot monitor running")
     : console.warn("⚠️  WiFi Manager: no wireless interface found — hotspot API limited"))
   .catch(err => console.error("❌ WiFi Manager monitor error:", err.message));
+
+// BLE onboarding bridge — the Node half of the phone-sets-the-network flow.
+// ble/dp-ble.py owns the radio and connects to the socket this opens; see
+// BLUETOOTH_ONBOARDING.md §4.3.  Starting the listener costs nothing on a box
+// with no Bluetooth: the daemon simply never connects, and a device pinned to
+// ONBOARDING_MODE=hotspot does not run the daemon at all.
+let bleBridge = null;
+if ((process.env.ONBOARDING_MODE || "auto") !== "hotspot") {
+  bleBridge = new BleBridge({
+    socketPath:          process.env.BLE_SOCKET || "/run/digitalpool-camera/ble.sock",
+    getDeviceName:       () => getDeviceName(),
+    getPrimaryMac:       () => getPrimaryMac(),
+    isRegistered:        () => isRegistered(),
+    loadRemoteConfig:    () => loadRemoteConfig(),
+    checkInternetCached: (opts) => checkInternetCached(opts),
+    createHandoffToken:  (identity) => createHandoffToken(identity),
+    getDisplayName:      () => getDisplayName(),
+    registerWith:        (credentials, opts) => registerWith(credentials, opts),
+    removeRegistration:  (idToken) => removeRegistration(idToken),
+    looksLikeIdToken:    (token) => looksLikeIdToken(token),
+    streamStatus:        () => bleStreamStatus(),
+    streamStart:         (camIdx) => bleStreamStart(camIdx),
+    streamStop:          (camIdx) => bleStreamStop(camIdx),
+    streamDestinationSet: (camIdx, args) => bleStreamDestinationSet(camIdx, args),
+    cameraMove:          (camIdx, args) => bleCameraMove(camIdx, args),
+    cameraHome:          (camIdx) => bleCameraHome(camIdx),
+    cameraHomeSave:      (camIdx) => bleCameraHomeSave(camIdx),
+    overlayList:         (camIdx, args) => bleOverlayList(camIdx, args),
+    overlaySet:          (camIdx, args) => bleOverlaySet(camIdx, args),
+    wifiManager,
+    log: (...args) => console.log("🔵 BLE:", ...args),
+  });
+  bleBridge.start()
+    .then(ok => ok && console.log("✅ BLE onboarding bridge listening"))
+    .catch(err => console.error("❌ BLE bridge failed to start:", err.message));
+}
 
 // Initialize Puppeteer overlay (if available) — one instance per camera
 let puppeteerOverlay = null;   // Camera 1
@@ -580,6 +632,927 @@ streamController2.on("drift", (ppm) => {
   io.emit("streamDrift", { ppm, cameraIndex: 2 });
 });
 
+// ── Live stream state, for the app over BLE ──────────────────────────────────
+// BLUETOOTH_ONBOARDING.md §6.12. The pipeline already announces everything the
+// phone needs, but it announces it and forgets: bitrate and fps arrive as
+// events and are never stored, and nothing retains when a stream went live or
+// what the last failure said. A phone that connects mid-stream would otherwise
+// have to wait for the next tick to learn anything.
+//
+// These listeners are attached ALONGSIDE the Socket.IO ones above rather than
+// folded into them — an EventEmitter takes as many as it likes, and keeping
+// them separate means the web UI's behaviour cannot be changed by accident
+// while editing the app's.
+const _bleStream = {
+  1: { state: "idle", liveSince: null, bitrateMbps: null, fps: null, lastError: null, lastErrorAt: 0 },
+  2: { state: "idle", liveSince: null, bitrateMbps: null, fps: null, lastError: null, lastErrorAt: 0 },
+};
+
+// True while a BLE stream.start is in flight for that camera. Starting is noisy
+// — the idle preview is killed, a previous pipeline is torn down — and the
+// transient `stopped` and `error` events that produces are not the outcome.
+// While this is set, the tracker records what happened but does not announce
+// "error"; bleStreamStart() pushes the real state once it knows it.
+const _bleStreamStarting = { 1: false, 2: false };
+
+// A bitrate tick is once a second and a notification costs 10 ms of airtime at
+// the current framing (§6.12), so pushing every one would spend a noticeable
+// share of the link on a number nobody reads that fast. State changes are
+// pushed immediately; bitrate no more than this often.
+const BLE_STREAM_RATE_MS = 5000;
+const _bleStreamPushedAt = { 1: 0, 2: 0 };
+
+function pushBleStreamState(camIdx, { force = false } = {}) {
+  if (!bleBridge) return;
+  const now = Date.now();
+  if (!force && now - _bleStreamPushedAt[camIdx] < BLE_STREAM_RATE_MS) return;
+  _bleStreamPushedAt[camIdx] = now;
+  const live = _bleStream[camIdx];
+  bleBridge.broadcast("stream.state", {
+    camera: camIdx,
+    state: live.state,
+    liveSince: live.liveSince,
+    bitrateMbps: live.bitrateMbps,
+    fps: live.fps,
+    lastError: live.lastError,
+  });
+}
+
+function trackStreamForBle(sc, camIdx) {
+  const live = _bleStream[camIdx];
+  sc.on("preparing", () => {
+    live.state = "starting";
+    live.lastError = null;
+    live.lastErrorAt = 0;
+    pushBleStreamState(camIdx, { force: true });
+  });
+  sc.on("started", () => {
+    live.state = "streaming";
+    live.liveSince = new Date().toISOString();
+    live.lastError = null;
+    pushBleStreamState(camIdx, { force: true });
+  });
+  sc.on("stopped", () => {
+    // Tearing down the idle preview and any previous pipeline is part of
+    // STARTING. Announcing "idle" here would contradict the start that is
+    // still running, and it is what made a successful start report a failure.
+    if (_bleStreamStarting[camIdx]) return;
+    // A stop somebody ASKED for is clean, and clears whatever went wrong
+    // before it — the operator has acted, and a stale error under an idle
+    // camera is just confusing. An exit nobody asked for keeps its reason:
+    // that is the only thing worth telling anyone.
+    if (sc._stopRequested) {
+      live.state = "idle";
+      live.lastError = null;
+    } else if (live.state !== "error") {
+      live.state = "idle";
+    }
+    live.liveSince = null;
+    live.bitrateMbps = null;
+    live.fps = null;
+    pushBleStreamState(camIdx, { force: true });
+  });
+  sc.on("error", (error) => {
+    live.lastError = typeof error === "string" ? error : (error && error.message) || "Stream failed";
+    live.lastErrorAt = Date.now();
+    // Mid-start this is noise, not an outcome — a first attempt that exits and
+    // retries would otherwise push an error to the phone for a stream that
+    // goes on to work. The start decides and announces.
+    if (_bleStreamStarting[camIdx]) return;
+    live.state = "error";
+    pushBleStreamState(camIdx, { force: true });
+  });
+  // The PUBLISH rate, not the egress rate. "bitrate" is bytes MediaMTX sent to
+  // readers, which is 0 on a perfectly healthy stream nobody is watching —
+  // right for the web UI's Total Out graph, wrong next to "streaming" on a
+  // phone. b1b5 camera 2 was publishing 5.2 Mbps and reporting 0.
+  sc.on("bitrateIn", (mbps) => {
+    live.bitrateMbps = mbps;
+    pushBleStreamState(camIdx);
+  });
+  sc.on("fps", (fps) => { live.fps = fps; });
+}
+trackStreamForBle(streamController, 1);
+trackStreamForBle(streamController2, 2);
+
+/** The destination kind, as §6.12 defines it — from the SAVED config. */
+function bleDestinationKind(sc, camIdx) {
+  const cfg = sc.streamConfig || {};
+  // `youtube` and `facebook` are UI-only aliases that streamController
+  // normalises to `rtmp` when a stream starts, so a running pipeline cannot be
+  // asked which of the three it is. The saved value is the only place that
+  // still knows.
+  const saved = String(cfg.protocol || "").toLowerCase();
+  if (saved === "youtube" || saved === "facebook") return saved;
+  if (saved === "rtsp" || saved === "srt") {
+    // Our datacenter pulls these; a venue pointing them anywhere else is still
+    // "rtsp"/"srt" to the app, which only uses the kind to pick an icon.
+    return saved;
+  }
+  if (saved === "rtmp") {
+    const dest = String(cfg.destination || "");
+    if (/youtube\./i.test(dest)) return "youtube";
+    if (/facebook\./i.test(dest)) return "facebook";
+    return dest ? "rtmp" : "digitalpool";
+  }
+  return saved || "digitalpool";
+}
+
+/**
+ * The HLS preview URL, or null when there is nothing to watch.
+ *
+ * The path is the controller's own `previewPath` (/preview, /preview2) and NOT
+ * the outgoing stream's (/live, /live2). That distinction is the whole thing:
+ * `live` only exists while a stream is running, and the preview is wanted most
+ * when one is NOT — aiming a camera at a table before a match. `previewPath`
+ * carries video in both states, because the idle preview publishes to it
+ * (streamController.js:2116) and the streaming pipeline tees to it as well
+ * (:2935). One URL, always live, no new command and no on-demand plumbing.
+ *
+ * Confirmed on b1b5 with both cameras idle: MediaMTX had `preview` ready and
+ * no `live` path at all, which is exactly what the app saw as a 404.
+ */
+function bleHlsPreview(camIdx, present) {
+  if (!present) return null;          // nothing publishes for an empty slot
+  const sc = getSC(camIdx);
+  const ip = sc && typeof sc._getLocalIP === "function" ? sc._getLocalIP() : null;
+  if (!ip || ip === "127.0.0.1") return null;
+  const mtxPath = String(sc.previewPath || (camIdx === 2 ? "/preview2" : "/preview")).replace(/^\//, "");
+  return { hls: `http://${ip}:8888/${mtxPath}/index.m3u8`, lanOnly: true };
+}
+
+// ── §6.14 camera.* — moving a camera from the app ────────────────────────────
+//
+// One step is 3600 hardware units out of a 936000 pan range — 260 steps end to
+// end — so a single step per call would take 78 s to sweep at the app's 300 ms
+// repeat. `speed` buys that back.
+const PTZ_SPEED_STEPS = { 1: 2, 2: 6, 3: 15 };
+
+// A camera.move that sends `step_deg` moves that many degrees per call, the
+// app's step size (Ultra fine 0.1, Fine 0.5, Normal 1, Coarse 5). V4L2 counts
+// pan/tilt in arc-seconds, 3600 to the degree, and moves in whole hardware
+// steps (3600 on B1B5: 1 degree); an OBSBOT driven through its SDK moves in
+// finePtzStep() units (360: 0.1 degree), so only it can do less than 1 degree.
+// A step smaller than the camera can move is one of its own steps. Holding a
+// button repeats at the chosen size, without speeding up. A move without
+// step_deg keeps the speed steps above, for apps from before it.
+const ARCSEC_PER_DEGREE = 3600;
+const PTZ_MAX_STEP_DEG = 45;
+
+/**
+ * Steps for one move of `stepDeg` degrees on an axis: { steps, unit }, unit
+ * being the hardware units per step (passed to pan/tilt as the web page passes it).
+ * @param {{step:number}} ctrl - the axis' hardware control
+ * @param {number|null} fineStep - cam.finePtzStep(): an OBSBOT's SDK step, else null
+ */
+function ptzDegreeSteps(ctrl, fineStep, stepDeg) {
+  const unit = fineStep || ctrl.step || ARCSEC_PER_DEGREE;
+  return { steps: Math.max(1, Math.round((stepDeg * ARCSEC_PER_DEGREE) / unit)), unit };
+}
+
+/**
+ * What this camera can actually be told to do, per axis.
+ *
+ * Per camera and NOT per box, because the two in the field are not the same
+ * camera: 85E4 exposes zoom_absolute and nothing else, while b1b5 has pan,
+ * tilt, zoom and the rate controls. A box-level flag would draw pan buttons on
+ * a camera with no pan motor.
+ *
+ * `confident: false` means absolute controls exist but the USB descriptor could
+ * not confirm a motor is attached. It is reported, not enforced: writing to a
+ * fixed camera's pan_absolute is harmless, and hiding the controls on a real
+ * PTZ camera is the worse of the two mistakes.
+ */
+function blePtzCapability(camIdx) {
+  const cam = getCam(camIdx);
+  // ONLY what was read from the camera that is plugged in. `cam.controls` is a
+  // hardcoded OBSBOT table used as a fallback elsewhere and describes nothing
+  // about this device — falling back to it reported pan, tilt, zoom and focus
+  // all true for an empty camera 2 slot on 85E4.
+  const hw = cam.discoveredControls;
+  const detected = _detection[camIdx] && _detection[camIdx].ptz;
+  const confident = detected ? !!detected.confident : true;
+  if (!hw || getActiveSource(camIdx).type !== "usb") {
+    return { pan: false, tilt: false, zoom: false, focus: false, confident };
+  }
+
+  // An operator who switched PTZ off means pan and tilt are off, whatever the
+  // hardware lists. It does NOT mean zoom is off — see below.
+  const ptzOff = getCapabilityMode(camIdx, "ptz") === "off";
+  return {
+    pan: !ptzOff && !!hw.pan_absolute,
+    tilt: !ptzOff && !!hw.tilt_absolute,
+    // Zoom is deliberately NOT gated on the PTZ detection. That detection
+    // answers "is there a motor to pan and tilt with", and on 85E4 it says no
+    // — correctly, it is a fixed lens. But that camera exposes zoom_absolute
+    // 0-50, the web UI zooms it, and gating zoom on the PTZ answer reported
+    // zoom: false for a control that works.
+    zoom: !!hw.zoom_absolute,
+    focus: !!hw.focus_absolute && resolveCapability(camIdx, "focus").supported,
+    // Pan/tilt in steps under a degree (an OBSBOT through its SDK), for camera.move's step_deg
+    fine: !ptzOff && (!!hw.pan_absolute || !!hw.tilt_absolute) && typeof cam.finePtzStep === "function" && !!cam.finePtzStep(),
+    confident,
+  };
+}
+
+/**
+ * Where a camera is now, in the shape §6.14 returns after every move.
+ *
+ * An axis the camera does not have reports null rather than a number.
+ * `currentPan` is this controller's own counter and holds a stale value on a
+ * camera with no pan motor — 85E4 answered `pan: -46800` for a fixed lens,
+ * which is a number the app could draw a slider from and nothing could move.
+ */
+function blePtzPosition(camIdx) {
+  const cam = getCam(camIdx);
+  const caps = blePtzCapability(camIdx);
+  return {
+    camera: camIdx,
+    pan: caps.pan ? (cam.currentPan ?? null) : null,
+    tilt: caps.tilt ? (cam.currentTilt ?? null) : null,
+    zoom: caps.zoom ? (cam.config ? (cam.config.zoom_absolute ?? null) : null) : null,
+  };
+}
+
+function blePtzError(code, message) {
+  const err = new Error(message);
+  err.bleCode = code;
+  return err;
+}
+
+/**
+ * §6.14 `camera.move`. One discrete move per call — the app repeats while a
+ * button is held, and stopping is what happens when the repeats stop.
+ *
+ * There is deliberately no dead-man timeout, because the runaway it would
+ * guard against cannot happen here: every move is an absolute write that has
+ * already finished when this returns. A dropped link means no further command,
+ * and the camera stays where it is. The rate controls (pan_speed,
+ * zoom_continuous) are the shape that CAN run away, and are not used.
+ */
+async function bleCameraMove(camIdx, args = {}) {
+  const dir = (v) => (v === 1 || v === -1 ? v : Number(v) === 1 ? 1 : Number(v) === -1 ? -1 : 0);
+  const pan = dir(args.pan), tilt = dir(args.tilt), zoom = dir(args.zoom);
+  const speedRaw = Number(args.speed);
+  const speed = PTZ_SPEED_STEPS[speedRaw] ? speedRaw : 2;
+  const steps = PTZ_SPEED_STEPS[speed];
+  // The app's step size in degrees (see ptzDegreeSteps), when sent
+  const stepDegRaw = args.step_deg == null ? NaN : Number(args.step_deg);
+  const stepDeg = stepDegRaw > 0 ? Math.min(PTZ_MAX_STEP_DEG, stepDegRaw) : null;
+
+  if (!pan && !tilt && !zoom) return blePtzPosition(camIdx);   // a no-op, not an error
+
+  const caps = blePtzCapability(camIdx);
+  for (const [axis, want] of [["pan", pan], ["tilt", tilt], ["zoom", zoom]]) {
+    if (want && !caps[axis]) {
+      throw blePtzError("NO_PTZ", `This camera cannot ${axis}.`);
+    }
+  }
+
+  const cam = getCam(camIdx);
+  const hwControls = cam.discoveredControls || cam.controls || {};
+  const fineStep = typeof cam.finePtzStep === "function" ? cam.finePtzStep() : null;
+  // { steps, unit } for an axis: the app's step size, or the old speed steps (unit null = hardware step)
+  const sized = (name) => (stepDeg && hwControls[name] ? ptzDegreeSteps(hwControls[name], fineStep, stepDeg) : { steps, unit: null });
+  if (pan) {
+    // §6.14 defines pan +1 as "the view moves right", which is what the app's
+    // right arrow means. This codebase's step sign is the OPPOSITE for pan and
+    // the SAME for tilt, which is genuinely surprising and was got wrong here:
+    //
+    //   public/app.js:919-920   Pan Left  = +steps   Pan Right = -steps
+    //   public/app.js:921-922   Tilt Up   = +steps   Tilt Down = -steps
+    //
+    // So a view-right request is a NEGATIVE step count, and passing +1 through
+    // unchanged panned left — exactly the reversal reported from the app.
+    // Tilt needs no flip and gets none.
+    const { steps: panSteps, unit: panUnit } = sized("pan_absolute");
+    const viewSteps = -pan * panSteps;
+    // Some cameras have the pan motor wired opposite to that convention. The
+    // web UI corrects for it after applying the button's sign, so this must
+    // too, in the same order, or the same box would pan one way from the
+    // browser and the other from the phone.
+    const inverted = getSC(camIdx).streamConfig?.panInverted || false;
+    await cam.pan(inverted ? -viewSteps : viewSteps, panUnit);
+  }
+  // A camera mounted upside down needs tilt reversed as well as pan; same
+  // flag the web UI's tilt handler honours, so phone and browser agree.
+  if (tilt) {
+    const tiltInverted = getSC(camIdx).streamConfig?.tiltInverted || false;
+    const { steps: tiltSteps, unit: tiltUnit } = sized("tilt_absolute");
+    await cam.tilt(tiltInverted ? -tilt * tiltSteps : tilt * tiltSteps, tiltUnit);
+  }
+  if (zoom) {
+    const hw = hwControls.zoom_absolute || { min: 0, max: 100, step: 1 };
+    const current = Number(cam.config?.zoom_absolute ?? hw.min ?? 0);
+    // Zoom has no degrees: one of the camera's own steps per degree of the step size, at least one
+    const zoomSteps = stepDeg ? Math.max(1, Math.round(stepDeg)) : steps;
+    const next = Math.max(hw.min, Math.min(hw.max, current + zoom * zoomSteps * (hw.step || 1)));
+    if (next !== current) await cam.zoom(next);
+  }
+  // Same as every other PTZ entry point: a camera that was moved should come
+  // back on its own if nobody moves it again.
+  armAutoHome(camIdx, "ble camera.move");
+  return blePtzPosition(camIdx);
+}
+
+/** §6.14 `camera.home` — the saved startup position, which already exists. */
+async function bleCameraHome(camIdx) {
+  const cam = getCam(camIdx);
+  if (!cam.loadStartupPosition()) {
+    throw blePtzError("NO_HOME", "No home position has been saved for this camera yet.");
+  }
+  cancelAutoHome(camIdx);        // already going home; nothing for it to return
+  await cam.applyStartupPosition();
+  return blePtzPosition(camIdx);
+}
+
+/** §6.14 `camera.home.save` — home becomes wherever the camera is now. */
+function bleCameraHomeSave(camIdx) {
+  const caps = blePtzCapability(camIdx);
+  if (!caps.pan && !caps.tilt && !caps.zoom) {
+    throw blePtzError("NO_PTZ", "This camera has no position to save.");
+  }
+  cancelAutoHome(camIdx);        // home is here now, so there is nothing to return to
+  const result = getCam(camIdx).saveStartupPosition();
+  if (!result.success) throw blePtzError("INTERNAL", result.error || "Could not save the home position");
+  return blePtzPosition(camIdx);
+}
+
+// ── §6.15 overlay.* — choosing a camera's overlay from the app ───────────────
+//
+// The box sends `mine` + `builtin` + `none` and NOT `public`. Measured on a
+// real account: 55 overlays, 10,564 bytes of JSON, against §6.2's 4,335-byte
+// ceiling — the full list is refused outright rather than merely slow. The app
+// fetches public overlays from DigitalPool itself, which it can, because they
+// are public.
+//
+// What cannot move to the app is validation: since it chooses from its own
+// query, overlay.set can arrive with any id at all, and the only thing stopping
+// a phone naming another account's overlay is the check here.
+
+/** The DigitalPool branded layer, as a pickable entry. */
+const BUILTIN_OVERLAY_ID = "builtin:digitalpool";
+const NONE_OVERLAY_ID = "none";
+
+/** Which overlay a camera is showing now, as §6.15 reports it. */
+function bleCurrentOverlay(camIdx) {
+  const sc = getSC(camIdx);
+  const cfg = sc.streamConfig || {};
+  const url = (cfg.overlayUrl || "").trim();
+  if (!cfg.remoteOverlayEnabled || !url) return null;
+  if (url === brandedOverlay().url) {
+    return { id: BUILTIN_OVERLAY_ID, name: "DigitalPool" };
+  }
+  // Best effort on the name: it comes from the cached list, and is null when
+  // the box has not fetched one since boot. The app has the list and fills it.
+  const cached = _overlayListCache[camIdx].overlays || [];
+  const hit = cached.find((o) => o.url === url);
+  return { id: hit ? hit.id : url, name: hit ? hit.name : null };
+}
+
+/** §6.15 `overlay.list`. */
+async function bleOverlayList(camIdx, args = {}) {
+  const offset = Math.max(0, parseInt(args.offset, 10) || 0);
+  const limitRaw = parseInt(args.limit, 10);
+  const limit = Math.max(1, Math.min(Number.isFinite(limitRaw) ? limitRaw : 50, 100));
+
+  let mine = [];
+  try {
+    const { overlays } = await fetchOverlayList(camIdx);
+    mine = overlays.filter((o) => o.scope === "mine");
+  } catch (e) {
+    // An unregistered box, or one that cannot reach DigitalPool, still has
+    // "none" and the branded layer to offer. Failing the whole command would
+    // leave the app unable to turn an overlay OFF.
+    if (!e.notRegistered && !e.upstream) throw e;
+    console.warn(`overlay.list [Cam${camIdx}]: ${e.message} — offering builtin and none only`);
+  }
+
+  const all = [
+    { id: NONE_OVERLAY_ID, name: "No overlay", scope: "none" },
+    { id: BUILTIN_OVERLAY_ID, name: "DigitalPool", scope: "builtin",
+      description: "The DigitalPool branded layer." },
+    ...mine.map((o) => ({
+      id: o.id, name: o.name, scope: "mine",
+      ...(o.description ? { description: o.description } : {}),
+      ...(o.thumbnail_url ? { thumbnail_url: o.thumbnail_url } : {}),
+    })),
+  ];
+
+  const current = bleCurrentOverlay(camIdx);
+  return {
+    items: all.slice(offset, offset + limit),
+    total: all.length,
+    offset,
+    limit,
+    current: current ? current.id : null,
+    // effectiveOverlay()'s answer: will this account's OWN overlay actually be
+    // drawn, or replaced by the branded one? Always true since ENFORCE_PACKAGES
+    // went false (2026-11-14) — kept because it matters the moment enforcement
+    // returns, and the app must never offer an overlay the box would replace.
+    customAllowed: subscriptionManager.can("overlays"),
+  };
+}
+
+// A 1x1 fully transparent PNG, 68 bytes.
+//
+// Written in place of a deleted overlay so the running pipeline can simply
+// hot-swap to "nothing" instead of being respawned. That matters more than it
+// sounds: restarting the publisher makes MediaMTX start a NEW low-latency HLS
+// muxer — a new EXT-X-MAP init segment and a window of #EXT-X-GAP entries —
+// and a player that does not fully re-initialise sits on its last frame. Which
+// looks exactly like "the overlay did not go away".
+//
+// Deliberately under 100 bytes: startPersistentIdlePreview() only includes
+// gdkpixbufoverlay when the PNG exists AND is larger than that, so a later
+// rebuild for any other reason correctly drops the element.
+const TRANSPARENT_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+  "base64"
+);
+
+/**
+ * Wait for a real overlay PNG to land, then rebuild the idle preview.
+ *
+ * Rebuilding the moment an overlay is SET is too early and silently produces a
+ * pipeline with no overlay element: startPersistentIdlePreview() only includes
+ * gdkpixbufoverlay when the PNG already exists and is over 100 bytes, and the
+ * renderer needs a second or two — longer for a slow remote page — to produce
+ * its first screenshot. The web UI's handler solves this by waiting for the
+ * first real screenshot event; this waits for the file, which needs no
+ * coupling to the producer and covers the Skia renderer too.
+ */
+async function rebuildIdlePreviewWhenOverlayReady(camIdx, reason, timeoutMs = 30000) {
+  const sc = getSC(camIdx);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const st = fsSync.statSync(sc.pngOverlayPath);
+      if (st.size > 100) break;
+    } catch { /* not there yet */ }
+    await new Promise((r) => setTimeout(r, 500));
+    // The overlay may have been changed again, or turned off, while waiting.
+    if (!sc.streamConfig.remoteOverlayEnabled || !sc.streamConfig.overlayUrl) return;
+    if (sc.isStreaming) return;          // a stream took over; its pipeline composites
+  }
+  await rebuildIdlePreview(camIdx, reason);
+}
+
+/**
+ * Rebuild a camera's idle preview so it picks up an overlay change.
+ *
+ * The idle preview is a gst-launch pipeline that decides at BUILD time whether
+ * to include gdkpixbufoverlay, so it cannot add or drop the element by itself.
+ *
+ * **Draining the in-flight start first is the whole point.**
+ * startPersistentIdlePreview() silently no-ops while another start is running —
+ * boot warm-up, a source change, an auto-restart, /video/stream — so calling it
+ * during one drops the rebuild on the floor and leaves the preview showing the
+ * old overlay until something else restarts it. That is exactly what was
+ * reported from the app, and the web UI's updateOverlay handler already carried
+ * a comment warning about this trap. I walked into it anyway; this is the same
+ * drain, in a function both can call.
+ */
+async function rebuildIdlePreview(camIdx, reason) {
+  let q = camIdx === 2 ? _idlePreviewStartQueue2 : _idlePreviewStartQueue;
+  while (q) {
+    try { await q; } catch (_) { /* a failed start still clears the way */ }
+    q = camIdx === 2 ? _idlePreviewStartQueue2 : _idlePreviewStartQueue;
+  }
+  console.log(`📸 [Cam${camIdx}] ${reason} — rebuilding idle preview`);
+  await startPersistentIdlePreview(camIdx);
+  io.emit("refreshIdlePreview", { cameraIndex: camIdx });
+}
+
+/**
+ * Take a camera's overlay off the screen.
+ *
+ * Stopping the producer is what actually clears it: that DELETES the overlay
+ * PNG, and the pipeline notices the file is gone on its next poll and drops the
+ * composition. Nothing else does — applyEffectiveOverlay() only stops the
+ * refresh timer, which leaves the last rendered PNG on disk with its old mtime,
+ * and a running pipeline happily composites it forever.
+ *
+ * Shared with the web UI's updateOverlay handler so the two cannot disagree
+ * about what "None" means.
+ */
+async function stopOverlayProducer(camIdx, why) {
+  const camPuppeteer = camIdx === 2 ? puppeteerOverlay2 : puppeteerOverlay;
+  if (!camPuppeteer) return false;
+  console.log(`🛑 [Cam${camIdx}] ${why} — stopping the overlay renderer...`);
+  await camPuppeteer.stop();
+  if (camIdx === 2) puppeteerOverlay2 = null;
+  else puppeteerOverlay = null;
+  return true;
+}
+
+/** §6.15 `overlay.set`. */
+async function bleOverlaySet(camIdx, args = {}) {
+  const raw = args.id;
+  const id = raw === null || raw === undefined || raw === NONE_OVERLAY_ID ? null : String(raw);
+
+  let url = "";
+  if (id === BUILTIN_OVERLAY_ID) {
+    const branded = brandedOverlay();
+    if (!branded.url) {
+      const err = new Error("This camera has no DigitalPool layer configured.");
+      err.bleCode = "OVERLAY_NOT_ALLOWED";
+      throw err;
+    }
+    url = branded.url;
+  } else if (id !== null) {
+    // Validated against the FULL list — the one that includes public — because
+    // the app picks public overlays from its own query and the box never sent
+    // them. Without this, any id the phone invented would be rendered.
+    let overlays = [];
+    try {
+      ({ overlays } = await fetchOverlayList(camIdx));
+    } catch (e) {
+      const err = new Error(
+        e.notRegistered
+          ? "This camera is not registered to a DigitalPool account, so it cannot use that overlay."
+          : `This camera could not check that overlay with DigitalPool: ${e.message}`
+      );
+      err.bleCode = e.bleCode || "INTERNAL";
+      throw err;
+    }
+    const hit = overlays.find((o) => String(o.id) === id);
+    if (!hit) {
+      const err = new Error("That overlay is not available to this camera's DigitalPool account.");
+      err.bleCode = "OVERLAY_NOT_ALLOWED";
+      throw err;
+    }
+    url = hit.url;
+  }
+
+  // The same path the web UI's panel takes, so the two cannot drift: persist
+  // on the controller, then retarget the live renderer. The composited PNG is
+  // picked up by mtime, so nothing rebuilds the pipeline.
+  const sc = getSC(camIdx);
+  sc.updateOverlay({ remoteOverlayEnabled: !!url, overlayUrl: url });
+
+  let hotSwapped = false;
+  if (!url) {
+    // Clearing is NOT the same path as setting, and treating it as one was the
+    // bug: applyEffectiveOverlay() stops the refresh timer and nothing else, so
+    // the last PNG stayed on disk and the pipeline kept drawing it. Stopping
+    // the producer is what removes it, because that deletes the file.
+    await stopOverlayProducer(camIdx, "Overlay set to None over BLE");
+    // Then put a transparent frame back, so a pipeline that already has the
+    // overlay element can hot-swap to nothing rather than being respawned.
+    // gst-idle-preview.py reloads on mtime, so this lands within its poll —
+    // and the publisher keeps running, which is the whole point: a restart
+    // resets MediaMTX's HLS muxer and leaves a player on its last frame.
+    if (!sc.isStreaming && _idlePreviewHasOverlay[camIdx]) {
+      try {
+        fsSync.writeFileSync(sc.pngOverlayPath, TRANSPARENT_PNG);
+        hotSwapped = true;
+        console.log(`♻️  [Cam${camIdx}] Overlay cleared by hot-swap — no preview restart`);
+      } catch (e) {
+        console.warn(`⚠️  [Cam${camIdx}] transparent overlay write failed: ${e.message}`);
+      }
+    }
+  } else {
+    await applyEffectiveOverlay(camIdx);
+  }
+  syncOverlayStreamLive(camIdx);
+
+  // A running stream needs no rebuild — its pipeline hot-swaps the PNG by mtime
+  // and its tee to /preview follows. An idle one does, and it is NOT awaited:
+  // draining the start queue and respawning took 4.9 s when measured, which is
+  // half the app's request timeout spent holding a BLE command slot on a link
+  // that carries 1,700 bytes a second. The reply says the overlay was set,
+  // which is true the moment the config is written; the preview catches up a
+  // second or two later, which is what the app asked for.
+  if (!sc.isStreaming && !hotSwapped) {
+    const reason = `Overlay set to ${id || "none"} over BLE`;
+    const warn = (e) => console.warn(`⚠️  [Cam${camIdx}] idle preview rebuild: ${e.message}`);
+    if (url && _idlePreviewHasOverlay[camIdx]) {
+      // The element is already in the running pipeline, which reloads the PNG
+      // on mtime. Switching between overlays therefore needs no restart at all
+      // — and not restarting is what keeps the HLS muxer, and the app's
+      // player, from having to start over.
+      console.log(`♻️  [Cam${camIdx}] Overlay switch — hot-swapping PNG in place (no rebuild)`);
+    } else if (url) {
+      rebuildIdlePreviewWhenOverlayReady(camIdx, reason).catch(warn);
+    } else {
+      rebuildIdlePreview(camIdx, reason).catch(warn);
+    }
+  }
+
+  // Setting the SAME overlay again is a refresh, deliberately: it re-reads the
+  // design and redraws. applyEffectiveOverlay() does nothing when the renderer
+  // is already pointed at that URL, which is right for a retarget and wrong
+  // for the "it has stopped following the table, try again" case the operator
+  // is actually in. This is the same call /api/overlay/refresh makes.
+  if (url) {
+    const producer = camIdx === 2 ? puppeteerOverlay2 : puppeteerOverlay;
+    if (producer && typeof producer.refresh === "function") {
+      try { producer.refresh(); } catch (e) { console.warn(`overlay refresh [Cam${camIdx}]: ${e.message}`); }
+    }
+  }
+  io.emit("streamStatus", { ...sc.getStatus(), cameraIndex: camIdx });
+
+  console.log(`🎨 [Cam${camIdx}] Overlay set over BLE: ${id || "none"}`);
+  return { camera: camIdx, current: bleCurrentOverlay(camIdx) };
+}
+
+// Which table each camera is on can change in DigitalPool at any time — a
+// camera gets reassigned on the devices tab, or by duocastCameras set_table —
+// and tableNames refreshes on a SIX HOUR timer, which was fine when its only
+// job was labelling alert emails. The app puts it on screen, so a stale label
+// is wrong in front of somebody. This kicks a refresh when the cached answer
+// is older than a minute, without blocking the status that asked: the caller
+// gets what is cached now, the next one gets the new value.
+const TABLE_NAME_MAX_AGE_MS = 60 * 1000;
+let _tableNamesRefreshedAt = 0;
+let _tableNamesRefreshing = false;
+
+function freshenTableNames() {
+  const now = Date.now();
+  if (_tableNamesRefreshing || now - _tableNamesRefreshedAt < TABLE_NAME_MAX_AGE_MS) return;
+  _tableNamesRefreshing = true;
+  _tableNamesRefreshedAt = now;
+  Promise.resolve()
+    .then(() => tableNames.refresh())
+    .catch((e) => console.warn(`table names refresh: ${e.message}`))
+    .finally(() => { _tableNamesRefreshing = false; });
+}
+
+/** §6.12 `stream.status`. One entry per camera slot. */
+function bleStreamStatus() {
+  const cfg = loadRemoteConfig();
+  // Two shapes in the field. A box registered through the newer path gets a
+  // `devices[]` with a row per camera; one registered earlier has a single
+  // scalar `deviceId`, which is the box's own venue_devices row and therefore
+  // camera 1's. Seen on 85E4: { registered: true, deviceId: 1713 } and no
+  // array at all, which the array-only lookup read as "not registered yet".
+  const devices = Array.isArray(cfg.devices) ? cfg.devices : [];
+  const scalarDeviceId = !devices.length && cfg.deviceId ? String(cfg.deviceId) : null;
+  freshenTableNames();
+  const cameras = [1, 2].map((camIdx) => {
+    const sc = getSC(camIdx);
+    const live = _bleStream[camIdx];
+    const source = getActiveSource(camIdx);
+    let present = false;
+    if (source.type === "usb") {
+      present = fsSync.existsSync(source.device || (camIdx === 2 ? CAMERA_DEVICE_2 : CAMERA_DEVICE));
+    } else if (source.type === "rtsp") present = !!source.rtspUrl;
+    else if (source.type === "rtmp") present = !!source.rtmpUrl;
+    else if (source.type === "ndi")  present = !!source.ndiName;
+
+    // The controller is the authority on whether a pipeline is up; the tracker
+    // adds what it cannot say — that a start is still in flight, and why the
+    // last one failed. Reconciling them here means a phone that connects
+    // mid-stream is told the truth rather than whatever this process happened
+    // to witness.
+    let state = live.state;
+    if (sc.isStreaming && state !== "starting") state = "streaming";
+    else if (!sc.isStreaming && state === "streaming") state = "idle";
+    const dest = (sc.streamConfig && sc.streamConfig.destination) || "";
+    const savedProtocol = String((sc.streamConfig && sc.streamConfig.protocol) || "").trim();
+    const device = devices.find((d) => Number(d.camera) === camIdx) || null;
+    return {
+      camera: camIdx,
+      // Two different things, kept apart because the app shows them together
+      // as "<table> - Camera <n>":
+      //   name  — a custom label for this camera, if the box has one
+      //   table — the table its venue_devices row points at, refreshed above
+      // An absent camera has neither. tableNames caches a label per slot, and
+      // on a one-camera box both slots can hold the same one — 85E4 has
+      // {"1":"Table 1","2":"Table 1"} — so letting an empty slot inherit it
+      // put two cameras called "Table 1" in the app's list.
+      name: present ? ((sc.streamConfig && sc.streamConfig.name) || null) : null,
+      table: present ? (tableNames.get(camIdx) || null) : null,
+      present,
+      state,
+      // A saved protocol IS a destination, whether or not there is a URL to go
+      // with it. The normal DigitalPool setup — rtsp or srt, pulled by Wowza —
+      // has no URL at all, and so did rtmp with no target, which publishes to
+      // the local MediaMTX. Requiring a URL reported `destination: null` for a
+      // perfectly configured camera, and the app read that as "nowhere to
+      // stream" and greyed out Start. null now means only that nothing at all
+      // is configured, which with protocol defaulting to "rtsp" is rare.
+      destination: savedProtocol
+        ? {
+            kind: bleDestinationKind(sc, camIdx),
+            url: dest ? StreamController.redactStreamKey(dest) : null,
+            // What the phone called it when it set the key, e.g.
+            // "YouTube · My Channel", so the camera row can say where it goes
+            // without the app having to recognise an RTMP hostname.
+            label: (sc.streamConfig && sc.streamConfig.destinationLabel) || null,
+          }
+        : null,
+      liveSince: live.liveSince,
+      bitrateMbps: live.bitrateMbps,
+      fps: live.fps,
+      recording: recordingManager.isCameraRecording(camIdx),
+      deviceId: device ? String(device.id || device.device_id || "") || null
+                       : (camIdx === 1 ? scalarDeviceId : null),
+      lastError: live.lastError,
+      ptz: blePtzCapability(camIdx),
+      overlay: bleCurrentOverlay(camIdx),
+      preview: bleHlsPreview(camIdx, present),
+    };
+  });
+  return { cameras };
+}
+
+/** §6.12 `stream.start` — returns the RESULTING state, not an ack. */
+async function bleStreamStart(camIdx) {
+  const sc = getSC(camIdx);
+  if (sc.isStreaming) {
+    return { camera: camIdx, state: "streaming", liveSince: _bleStream[camIdx].liveSince, already: true };
+  }
+  const source = getActiveSource(camIdx);
+  if (source.type === "none") {
+    const err = new Error(
+      `No camera is assigned to camera ${camIdx} on this box. `
+      + "Open the camera's web page, go to Camera Settings and choose a camera for this slot."
+    );
+    err.bleCode = "NO_CAMERA";
+    throw err;
+  }
+  // Rare — protocol defaults to "rtsp" — but a config with none would fail
+  // deep in the pipeline builder with "Unsupported protocol: ", which is not
+  // a sentence anybody can act on.
+  if (!String((sc.streamConfig && sc.streamConfig.protocol) || "").trim()) {
+    const err = new Error(
+      "This camera has no output mode set. Open the camera's web page, go to "
+      + "Stream Settings → Output and choose one."
+    );
+    err.bleCode = "NOT_CONFIGURED";
+    throw err;
+  }
+  // The gate is registration-only now (fb90305), but go through it rather than
+  // around it so the BLE path can never become the one that skips a check the
+  // web UI makes.
+  const refusal = streamStartGate(null, sc.streamConfig, sc);
+  if (refusal) {
+    const err = new Error(refusal.error);
+    err.bleCode = refusal.registrationRequired ? "NOT_REGISTERED" : "STREAM_FAILED";
+    throw err;
+  }
+
+  const live = _bleStream[camIdx];
+  live.lastError = null;
+  live.lastErrorAt = 0;
+  _bleStreamStarting[camIdx] = true;
+  let outcome;
+  try {
+    await sc.startStream(sc.streamConfig, { skipEntitlementCheck: true });
+    outcome = await waitForStreamOutcome(camIdx);
+  } finally {
+    _bleStreamStarting[camIdx] = false;
+  }
+
+  // Whatever happened, the phone hears it once, from here.
+  live.state = outcome.state;
+  if (outcome.state === "streaming") {
+    live.lastError = null;
+    if (!live.liveSince) live.liveSince = new Date().toISOString();
+  }
+  pushBleStreamState(camIdx, { force: true });
+
+  if (outcome.state !== "streaming") {
+    const err = new Error(outcome.lastError || "The stream did not start");
+    err.bleCode = "STREAM_FAILED";
+    throw err;
+  }
+  return { camera: camIdx, state: "streaming", liveSince: live.liveSince };
+}
+
+/**
+ * Wait for the pipeline to say what happened, up to §6.12's 15 s.
+ *
+ * **Polls `isStreaming` rather than racing the events**, which is the point.
+ * Starting is noisy: startStream() kills the idle preview and tears down any
+ * previous pipeline, so `stopped` fires while isStreaming is still false, and a
+ * first attempt can exit and retry. Resolving on the FIRST of
+ * started/error/stopped therefore answered "idle" — and so STREAM_FAILED — for
+ * a camera that went on to stream perfectly. That is exactly what the app saw:
+ * an error straight away, with the stream running.
+ *
+ * A start that ends up streaming can no longer report an error. One that really
+ * fails still answers early, once an error has stood unrecovered for
+ * STREAM_ERROR_GRACE_MS, rather than making somebody wait out the full timeout
+ * for news that is already in.
+ */
+const STREAM_ERROR_GRACE_MS = 3000;
+
+function waitForStreamOutcome(camIdx, timeoutMs = 15000) {
+  const sc = getSC(camIdx);
+  const live = _bleStream[camIdx];
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const tick = () => {
+      // The controller is the authority. If it says it is streaming, it is,
+      // whatever was emitted on the way here.
+      if (sc.isStreaming) return resolve({ state: "streaming", lastError: null });
+      const erroredFor = live.lastErrorAt ? Date.now() - live.lastErrorAt : 0;
+      if (live.lastError && erroredFor >= STREAM_ERROR_GRACE_MS) {
+        return resolve({ state: "error", lastError: live.lastError });
+      }
+      if (Date.now() >= deadline) {
+        return resolve({ state: live.lastError ? "error" : "idle", lastError: live.lastError || null });
+      }
+      setTimeout(tick, 250);
+    };
+    tick();
+  });
+}
+
+/**
+ * §6.16 `stream.destination.set` — where a camera sends its video.
+ *
+ * Two kinds:
+ *   digitalpool — back to the datacenter pull (rtsp). No URL, no key.
+ *   rtmp        — a push the phone supplies: a YouTube reusable stream key, a
+ *                 Facebook Page's persistent key, or any RTMP target.
+ *
+ * The protocol is baked into the pipeline when it is built, so a live camera
+ * has to be restarted for a change to take effect. That is the operator's call
+ * and not ours: a live camera refuses with STREAM_LIVE unless `restart: true`
+ * is sent, so the app can ask first and the box never cuts a broadcast itself.
+ */
+async function bleStreamDestinationSet(camIdx, args = {}) {
+  const kind = String(args.kind || "").toLowerCase();
+  if (kind !== "digitalpool" && kind !== "rtmp") {
+    const err = new Error('kind must be "digitalpool" or "rtmp"');
+    err.bleCode = "BAD_REQUEST";
+    throw err;
+  }
+
+  let protocol = "rtsp";
+  let destination = "";
+  let label = null;
+
+  if (kind === "rtmp") {
+    const server = String(args.server || "").trim().replace(/\/+$/, "");
+    const key = String(args.key || "").trim();
+    if (!/^rtmps?:\/\/[^/\s]+/i.test(server)) {
+      const err = new Error("Give an RTMP server address, like rtmp://a.rtmp.youtube.com/live2");
+      err.bleCode = "BAD_REQUEST";
+      throw err;
+    }
+    if (!key) {
+      const err = new Error("Give the stream key for that destination.");
+      err.bleCode = "BAD_REQUEST";
+      throw err;
+    }
+    protocol = "rtmp";
+    destination = `${server}/${key}`;
+    label = args.label ? String(args.label).slice(0, 120) : null;
+  }
+
+  const sc = getSC(camIdx);
+  const changed = (sc.streamConfig.protocol || "") !== protocol
+               || (sc.streamConfig.destination || "") !== destination;
+
+  const wasStreaming = sc.isStreaming;
+  if (wasStreaming && changed && args.restart !== true) {
+    const err = new Error(
+      "This camera is live. Changing where it streams restarts it, which "
+      + "interrupts the broadcast. Send restart: true to go ahead."
+    );
+    err.bleCode = "STREAM_LIVE";
+    throw err;
+  }
+
+  if (wasStreaming && changed) {
+    await bleStreamStop(camIdx);
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+
+  sc.updateConfig({ protocol, destination, destinationLabel: label });
+
+  let restarted = false;
+  if (wasStreaming && changed) {
+    await bleStreamStart(camIdx);
+    restarted = true;
+  }
+
+  console.log(`📡 [Cam${camIdx}] Destination set over BLE: ${kind}${label ? ` (${label})` : ""}`);
+  io.emit("streamStatus", { ...sc.getStatus(), cameraIndex: camIdx });
+  return {
+    camera: camIdx,
+    destination: {
+      kind: bleDestinationKind(sc, camIdx),
+      url: destination ? StreamController.redactStreamKey(destination) : null,
+      label,
+    },
+    restarted,
+  };
+}
+
+/** §6.12 `stream.stop`. Idempotent — stopping an idle camera is not an error. */
+async function bleStreamStop(camIdx) {
+  const sc = getSC(camIdx);
+  if (!sc.isStreaming) return { camera: camIdx, state: _bleStream[camIdx].state, already: true };
+  await sc.stopStream();
+  return { camera: camIdx, state: "idle" };
+}
+
 // ── CPU load broadcasting ─────────────────────────────────────────────────────
 // Reads /proc/stat every 2 seconds and broadcasts the CPU usage percentage
 // to all connected clients via socket.
@@ -705,6 +1678,105 @@ app.get("/api/auth/me", (req, res) => {
   res.json({ user: req.session.user });
 });
 
+/**
+ * GET /api/ping — "can this phone reach this camera, and is it the right one?"
+ *
+ * The app calls this before opening the web UI (§10 step 5). Two reasons it is
+ * a real endpoint rather than a GET of `/`:
+ *
+ *   * `/` redirects to /login when there is no session, so the app would be
+ *     measuring reachability by the shape of a redirect, and paying for an
+ *     HTML response to do it.
+ *   * **It answers a question the app cannot otherwise ask.** The address came
+ *     from `net.status` over Bluetooth, and a LAN address is a lease, not an
+ *     identity — by the time somebody taps "Manage Device" the router may have
+ *     given it to a different device. `shortId` lets the app confirm it
+ *     reached the camera it was talking to rather than whatever now answers on
+ *     that IP, which matters because the next thing it does is hand over a
+ *     one-time admin login.
+ *
+ * Unauthenticated by necessity, and deliberately thin: the name and shortId
+ * are already broadcast to anyone in Bluetooth range (§5.2), so this exposes
+ * nothing new. No venue, no owner, no registration state.
+ */
+app.get("/api/ping", (req, res) => {
+  const mac = getPrimaryMac();
+  res.json({
+    ok: true,
+    name: getDisplayName(),
+    shortId: mac ? mac.replace(/:/g, "").slice(-4) : "",
+    proto: 1,
+  });
+});
+
+// ── One-time login links from the mobile app (BLUETOOTH_ONBOARDING.md §9.2) ──
+//
+// The app has already established who the user is, over an encrypted BLE link.
+// Rather than make them type the shared admin password into a phone, it asks
+// the box for a single-use link and opens it in an in-app browser; the box
+// turns that link into a logged-in session.
+//
+// This is a password-free admin login, so the properties that keep it safe
+// matter more than the convenience:
+//
+//   * A token is ONLY ever minted over BLE (bleBridge.cmdWebLink). There is no
+//     HTTP route that issues one, so being able to reach this box over the
+//     network is not enough to get one.
+//   * 32 random bytes — 256 bits. Guessing is not a threat; the short life and
+//     single use are about a link leaking after the fact (shoulder-surfing, a
+//     screenshot, an in-app browser's history).
+//   * In memory only. A restart invalidates every outstanding token, which is
+//     the right default for something this powerful.
+//   * Single use, 120 seconds.
+//
+// Until grants land (§7) the BLE side additionally refuses to mint one unless
+// BLE_DEV_NO_AUTH=1, so a stranger in range cannot get themselves an admin
+// session on a box in a bar.
+const HANDOFF_TTL_MS = 120 * 1000;
+const _handoffTokens = new Map();   // token -> { identity, expiresAt }
+
+function createHandoffToken(identity) {
+  const now = Date.now();
+  // Opportunistic sweep — this map only ever holds a handful of entries, and
+  // an expired token must not linger in memory longer than it has to.
+  for (const [key, value] of _handoffTokens) {
+    if (value.expiresAt <= now) _handoffTokens.delete(key);
+  }
+  const token = require("crypto").randomBytes(32).toString("hex");
+  _handoffTokens.set(token, { identity, expiresAt: now + HANDOFF_TTL_MS });
+  return { token, expiresIn: Math.round(HANDOFF_TTL_MS / 1000) };
+}
+
+function consumeHandoffToken(token) {
+  if (typeof token !== "string" || !token) return null;
+  const entry = _handoffTokens.get(token);
+  if (!entry) return null;
+  _handoffTokens.delete(token);          // single use, consumed even if expired
+  if (entry.expiresAt <= Date.now()) return null;
+  return entry.identity;
+}
+
+app.get("/auth/handoff", (req, res) => {
+  const identity = consumeHandoffToken(req.query.t);
+  if (!identity) {
+    // Deliberately the same answer for "never existed", "already used" and
+    // "expired" — there is nothing useful to tell a browser here, and the app
+    // can always mint another.
+    return res.redirect("/login?handoff=expired");
+  }
+  req.session.user = {
+    username:            identity.username,
+    displayName:         identity.displayName,
+    role:                "admin",
+    // The app user never had a local password and does not need one, so the
+    // first-login prompt would be a dead end.
+    forcePasswordChange: false,
+    via:                 "app",
+  };
+  console.log(`🔑 App handoff: signed in as ${identity.username} (${identity.displayName})`);
+  req.session.save(() => res.redirect("/"));
+});
+
 // ── Apply auth guard to everything below ────────────────────────────────────
 app.use(requireAuth);
 
@@ -823,6 +1895,26 @@ function getDeviceName() {
  * back to WiFi (wl) then any other physical NIC only when no wired port exists.
  * Returns "" if none can be read.
  */
+/**
+ * The product name for this unit: `DP-DuoCast-B1B5`.
+ *
+ * Deliberately separate from getDeviceName(). That one is the canonical
+ * identifier — the hostname — and has to stay lowercase and DNS-safe because
+ * the NetBird peer name and the mediamtx host entries are derived from it.
+ * This is the human-facing form, and it is what the app's scan list, the web
+ * UI and the sticker on the box all show. The two always share their last four
+ * hex digits, so a box has one identity with two spellings.
+ *
+ * Derived from the MAC rather than from the hostname so that it is right even
+ * on a box an operator has renamed, and so it matches what ble/dp-ble.py and
+ * bleBridge.js compute independently.
+ */
+function getDisplayName() {
+  const mac = getPrimaryMac();
+  const suffix = mac ? mac.replace(/:/g, "").slice(-4).toUpperCase() : "0000";
+  return `DP-DuoCast-${suffix}`;
+}
+
 function getPrimaryMac() {
   const NET_DIR = "/sys/class/net";
   // Lower rank = higher priority: wired ethernet first, then WiFi, then other.
@@ -998,70 +2090,320 @@ async function getLocalWanIp() {
  * must keep registering against a cloud function that has not been updated yet
  * (see SUBSCRIPTION_CHECK.md).
  */
-function refusedForSubscription(res, resp) {
+/**
+ * Did this registration response carry a subscription refusal?
+ *
+ * **Registering a camera no longer depends on a plan** (Tim, 2026-11-11), so
+ * this no longer blocks anything. It is still called on every registration
+ * response, for a reason that is easy to delete by accident: asking the
+ * question is what RECORDS the subscription facts the device later runs on.
+ * `classifyRegistration()` → `recordRegistrationResult()` → `applyParsed()` is
+ * how `streamStartGate()` and `effectiveOverlay()` learn what this account
+ * has. Stop calling it and a box registers fine, then streams with no idea
+ * what it is entitled to until its next scheduled check.
+ *
+ * What the answer is used for now is wording: an older backend that still
+ * refuses with a 402 would otherwise have its plan-and-pricing sentence shown
+ * during registration, which is exactly what is not wanted.
+ *
+ * Returns null when nothing was refused, or a description of the refusal.
+ */
+function subscriptionRefusal(resp) {
   const { refused, reason, message, parsed } = subscriptionManager.classifyRegistration(resp);
-  if (!refused) return false;
-
+  if (!refused) return null;
   const label = parsed.plan || parsed.status || (reason === "worded" ? "stated in the error text" : "none");
-  console.log(`⛔ Registration refused — no active DigitalPool subscription [${reason}] (${label}): ${message || "no message"}`);
-  res.status(402).json({
-    // Prefer the service's own wording — it is more specific than anything we
-    // can say from here, and it is what the operator reads.
-    error: message || "This DigitalPool account does not have an active subscription. "
-                    + "Subscribe at digitalpool.com, then register this camera again.",
-    subscriptionRequired: true,
+  // Not "refused" any more — registration carries on. Saying otherwise in the
+  // journal is actively misleading now: it appeared one line above
+  // "✅ Device registered" on the first real app registration, which is exactly
+  // the sort of thing that sends somebody debugging a problem that is not there.
+  console.log(`🧾 Registration: account has no active subscription [${reason}] (${label})`
+            + `${message ? ` — ${message}` : ""} — registering anyway`);
+  return {
+    message: message || "This DigitalPool account does not have an active subscription. "
+                      + "Subscribe at digitalpool.com, then register this camera again.",
     subscription: { plan: parsed.plan, status: parsed.status, expiresAt: parsed.expiresAt },
-  });
-  return true;
+  };
+}
+
+
+/**
+ * Does this look like a Firebase ID token?
+ *
+ * A shape check, not a validity check — only the backend can say whether a
+ * token is genuine, and it does (`admin.auth().verifyIdToken`). The point here
+ * is to refuse obvious rubbish before putting it on the wire, since the value
+ * arrives over Bluetooth from whatever chose to connect.
+ */
+/**
+ * What a registration failure says when the real reason was a plan.
+ *
+ * Nothing shown while somebody is setting a camera up mentions plans, pricing
+ * or Enterprise (Tim, 2026-11-11). A current backend never refuses for those
+ * reasons at all; this only covers a box talking to an older one, where the
+ * alternative would be relaying its "subscribe at..." sentence verbatim.
+ */
+const PLAIN_REGISTRATION_FAILURE =
+  "The camera could not be registered. Try again, and contact DigitalPool support if it keeps failing.";
+
+/**
+ * Turn a refused registration response into a code the app can act on.
+ *
+ * **The status code decides first.** An earlier version asked
+ * `statusCode === 401 || ok === false || success === false` in one breath, so
+ * ANY refusal carrying `success:false` became AUTH_FAILED whatever its status
+ * — and the backend answers a missing venue with 404 and `success:false`. The
+ * app duly told the user their sign-in had failed when the real problem was
+ * the venue, which is the worst kind of wrong message: specific, confident and
+ * about the wrong thing. Seen on 2026-11-11 as
+ * `AUTH_FAILED "Venue not found"`.
+ *
+ * Returns a refusal object, or null when the response is not a refusal.
+ */
+function classifyRegistrationRefusal(resp, planRefusal) {
+  const wording = (fallback) => (planRefusal ? PLAIN_REGISTRATION_FAILURE
+                                             : (resp.body?.error || fallback));
+  if (resp.statusCode === 401) {
+    return {
+      state: "refused", code: "AUTH_FAILED",
+      message: wording("DigitalPool did not accept that sign-in"),
+    };
+  }
+  if (resp.statusCode >= 400) {
+    return {
+      state: "refused", code: "REGISTRATION_FAILED",
+      message: wording(`Registration service error (HTTP ${resp.statusCode})`),
+    };
+  }
+  // A 2xx that still says no. The only thing it can mean is that the identity
+  // was not accepted — a specific problem would have carried a status.
+  if (resp.body?.ok === false || resp.body?.success === false) {
+    return {
+      state: "refused", code: "AUTH_FAILED",
+      message: wording("DigitalPool did not accept that sign-in"),
+    };
+  }
+  return null;
+}
+
+function looksLikeIdToken(token) {
+  return typeof token === "string"
+    && token.length >= 100 && token.length <= 8192
+    && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token);
 }
 
 /**
- * Call the cloud function's `assign` action and, on success, persist the device
- * as registered (venue id/name, device id, NetBird IP).  Sends the HTTP response.
- * The password is used only for this call and never written to disk.
+ * The credentials half of a registration call.
+ *
+ * Two ways in. The web UI sends the operator's DigitalPool email and password.
+ * The mobile app sends the signed-in user's **Firebase ID token** instead, so
+ * nobody types a password into a phone to set up a camera — the login they
+ * already did is the authentication, and the backend verifies the token.
+ *
+ * Neither is ever written to disk, and neither is ever logged. What persists
+ * is `userId` and `ownerEmail` from the response, which is what the recurring
+ * subscription check is keyed by.
  */
-async function finalizeRegistration(res, { email, password, venueId, venueName, venueSlug, deviceName, ip }) {
+function registrationCredentials(credentials) {
+  if (credentials && credentials.idToken) return { idToken: credentials.idToken };
+  return { email: credentials.email, password: credentials.password };
+}
+
+/**
+ * Register this device, returning a result rather than writing to a response.
+ *
+ * This is the one registration path; `/api/setup/register` and the BLE
+ * `register.start` are both thin callers of it, so the web UI and the app
+ * cannot drift apart (§9.1). The ordering is the ordering registration has
+ * always had, and each step is here for a reason:
+ *
+ *   1. NetBird first, because the device has to report an IP it actually has.
+ *   2. Persist name/email/IP/MAC before calling out, so a crash mid-flight
+ *      does not lose what we knew.
+ *   3. Classify a subscription refusal BEFORE treating ok:false as an auth
+ *      failure — a refusal legitimately arrives as ok:false, and reading it as
+ *      "wrong password" sends the operator off fixing the wrong thing.
+ *
+ * Returns one of:
+ *   { state: "registered",  venue, ip, ... }
+ *   { state: "chooseVenue", venues, assignedVenueId, ip }
+ *   { state: "needVenue",   ip }
+ *   { state: "refused",     code, message, url? }
+ *
+ * `onProgress(stage)` reports "netbird" | "verifying" | "assigning".
+ */
+async function registerWith(credentials, {
+  venueId = "", venueName = "", venueSlug = "",
+  newVenue = null,
+  tableId = "", newTable = null,
+  alwaysChooseVenue = false,
+  onProgress = () => {},
+} = {}) {
+  const deviceName = getDeviceName();
   const macAddress = getPrimaryMac();
-  const localIp    = await getLocalWanIp();
-  let assign;
+  const auth = registrationCredentials(credentials);
+
+  onProgress("netbird");
+  let ip;
   try {
-    assign = await callDigitalPoolRegister({ action: "assign", email, password, venueId, deviceName, macAddress, netbirdIp: ip, local_ip: localIp });
+    ip = await ensureNetbirdUp();
   } catch (e) {
-    return res.status(502).json({ error: `Could not reach DigitalPool registration service: ${e.message}` });
+    return { state: "refused", code: "REGISTRATION_FAILED", message: e.message };
+  }
+  if (!ip) {
+    return {
+      state: "refused", code: "REGISTRATION_FAILED",
+      message: "NetBird did not receive an IP within 90 s. Check service logs.",
+    };
   }
 
-  // Subscription gate first, for the same reason as in /api/setup/register: a
-  // refusal arrives as ok:false and would otherwise read as a rejected login.
-  if (refusedForSubscription(res, assign)) return;
+  const cfg0 = loadRemoteConfig();
+  cfg0.deviceName = deviceName;
+  if (auth.email) cfg0.ownerEmail = auth.email;
+  cfg0.netbirdIp  = ip;
+  cfg0.macAddress = macAddress;
+  saveRemoteConfig(cfg0);
 
-  if (assign.statusCode === 401 || assign.body?.ok === false)
-    return res.status(401).json({ error: assign.body?.error || "DigitalPool rejected the registration" });
-  if (assign.statusCode >= 400)
-    return res.status(502).json({ error: assign.body?.error || `Registration service error (HTTP ${assign.statusCode})` });
+  const localIp = await getLocalWanIp();
+
+  // When a venue is already chosen — an existing one, or a new one to create —
+  // this is the assign step; otherwise verify first and find out what the
+  // account has.
+  if (!venueId && !newVenue) {
+    onProgress("verifying");
+    let verify;
+    try {
+      verify = await callDigitalPoolRegister({
+        action: "verify", ...auth, deviceName, macAddress, netbirdIp: ip, local_ip: localIp,
+      });
+    } catch (e) {
+      return {
+        state: "refused", code: "NO_INTERNET",
+        message: `Could not reach DigitalPool: ${e.message}`,
+      };
+    }
+
+    // Records the subscription facts; never refuses. See subscriptionRefusal().
+    const noted = subscriptionRefusal(verify);
+    // Both spellings: the cloud function answers `success:false` on a rejected
+    // sign-in and `ok:false` elsewhere, and subscriptionManager already treats
+    // the two as equivalent. Checking only one would let an HTTP 200 refusal
+    // fall through to the success path and be read for a venue list it does
+    // not have.
+    const verifyRefusal = classifyRegistrationRefusal(verify, noted);
+    if (verifyRefusal) return verifyRefusal;
+
+    const verifiedUserId = verify.body?.user_id || verify.body?.userId || verify.body?.uid || "";
+    const verifiedEmail  = verify.body?.email || verify.body?.ownerEmail || "";
+    if (verifiedUserId || verifiedEmail) {
+      const c = loadRemoteConfig();
+      if (verifiedUserId) c.userId = verifiedUserId;
+      // With an ID token the box never sees an email until the backend says
+      // one, so this is where ownerEmail comes from on the app path.
+      if (verifiedEmail && !c.ownerEmail) c.ownerEmail = verifiedEmail;
+      saveRemoteConfig(c);
+    }
+
+    const rawVenues = Array.isArray(verify.body?.venues) ? verify.body.venues : [];
+    const venues = rawVenues.map(v => ({
+      id:   v.venue_id   || v.id   || "",
+      name: v.venue_name || v.name || "",
+      slug: v.venue_slug || v.slug || "",
+      city: v.city || v.venue_city || "",
+    })).filter(v => v.id);
+    const assignedVenueId = verify.body?.assigned_venue_id || verify.body?.assignedVenueId || null;
+
+    // The app always picks the venue, including when there is one obvious
+    // candidate and including when there are none — it offers "Create a new
+    // venue", so an empty list is a usable answer rather than a dead end
+    // (Tim, 2026-11-11). Auto-selecting is what made registration appear to
+    // choose a venue name on its own.
+    //
+    // The web setup page has no create option, so it keeps the old behaviour:
+    // auto-select the obvious one, and say needVenue when there is nothing.
+    if (alwaysChooseVenue) return { state: "chooseVenue", venues, assignedVenueId, ip };
+
+    if (venues.length === 0) return { state: "needVenue", ip };
+
+    const selected = assignedVenueId
+      ? venues.find(v => v.id === assignedVenueId)
+      : (venues.length === 1 ? venues[0] : null);
+    if (!selected) return { state: "chooseVenue", venues, assignedVenueId, ip };
+
+    venueId   = selected.id;
+    venueName = selected.name || "";
+    venueSlug = selected.slug || "";
+  }
+
+  onProgress("assigning");
+  let assign;
+  try {
+    // Either an existing venue by id, or a new one to create — never both.
+    const venueArgs = newVenue ? { newVenue } : { venueId };
+    // Same for the table, and both are optional: with neither, the backend
+    // picks the venue's first table or creates "Table 1", which is what the
+    // web setup page relies on.
+    const tableArgs = newTable ? { newTable } : (tableId ? { tableId } : {});
+    assign = await callDigitalPoolRegister({
+      action: "assign", ...auth, ...venueArgs, ...tableArgs,
+      deviceName, macAddress, netbirdIp: ip, local_ip: localIp,
+    });
+  } catch (e) {
+    return {
+      state: "refused", code: "NO_INTERNET",
+      message: `Could not reach DigitalPool: ${e.message}`,
+    };
+  }
+
+  const noted = subscriptionRefusal(assign);
+  const assignRefusal = classifyRegistrationRefusal(assign, noted);
+  if (assignRefusal) return assignRefusal;
 
   const cfg = loadRemoteConfig();
   cfg.deviceName   = deviceName;
-  cfg.ownerEmail   = email;
-  // The account id is what the recurring subscription check is keyed by — it is
-  // the one piece of the operator's identity we keep, since the password is not.
+  cfg.ownerEmail   = assign.body?.email || assign.body?.ownerEmail || auth.email || cfg.ownerEmail || "";
+  cfg.displayName  = assign.body?.display_name || assign.body?.displayName || cfg.displayName || "";
   cfg.userId       = assign.body?.user_id || assign.body?.userId || assign.body?.uid || cfg.userId || "";
   cfg.netbirdIp    = ip;
   cfg.macAddress   = macAddress;
+  // With newVenue the id only exists in the response — there is nothing to
+  // fall back to, which is why a backend that does not echo venue_id would
+  // show up here as a registered box with no venue rather than an error.
   cfg.venueId      = assign.body?.venue_id   || assign.body?.venueId   || venueId;
-  // Prefer the values the registration response returns; fall back to what we
-  // already knew (from the verify venue list / the operator's picker choice).
-  cfg.venueName    = assign.body?.venue_name || assign.body?.venueName || venueName || "";
+  cfg.venueName    = assign.body?.venue_name || assign.body?.venueName || venueName
+                     || (newVenue ? newVenue.name : "") || "";
   cfg.venueSlug    = assign.body?.venue_slug || assign.body?.venueSlug || venueSlug || "";
-  cfg.deviceId     = assign.body?.device_id  || assign.body?.deviceId  || "";
+  // The response has never carried `device_id`; it returns `devices[]` — the
+  // venue_devices rows it created, two per box ("… Camera 1" and "Camera 2").
+  // The first is this device's record; both ids are kept because the second
+  // camera's row is just as real and a deregister may want either.
+  const assignedDevices = Array.isArray(assign.body?.devices) ? assign.body.devices : [];
+  cfg.deviceIds    = assignedDevices.map(d => d && d.id).filter(Boolean);
+  cfg.deviceId     = assign.body?.device_id || assign.body?.deviceId
+                     || cfg.deviceIds[0] || "";
+  // The table this DEVICE was registered to. Deliberately not fed into
+  // tableNames/tableNameFor(), which answer a different question — which table
+  // each CAMERA is pointed at, from its overlay URL. One box can carry two
+  // cameras on two tables, so collapsing the two would be wrong.
+  const assignedTable = assign.body?.table || null;
+  cfg.tableId      = assignedTable?.id    || assign.body?.table_id    || tableId || "";
+  cfg.tableName    = assignedTable?.label || assign.body?.table_label
+                     || (newTable ? newTable.label : "") || "";
   cfg.registered   = true;
   cfg.registeredAt = new Date().toISOString();
   saveRemoteConfig(cfg);
-  console.log(`✅ Device registered: ${deviceName} / ${email} → venue ${cfg.venueName || cfg.venueId} — NetBird IP ${ip}`);
-  return res.json({
-    success: true, ip, deviceName, ownerEmail: email,
-    venueId: cfg.venueId, venueName: cfg.venueName, venueSlug: cfg.venueSlug, deviceId: cfg.deviceId,
+  console.log(`✅ Device registered: ${deviceName} / ${cfg.ownerEmail} → venue ${cfg.venueName || cfg.venueId}`
+            + `${cfg.tableName ? `, ${cfg.tableName}` : ""} — NetBird IP ${ip}`);
+
+  return {
+    state: "registered", ip, deviceName,
+    ownerEmail: cfg.ownerEmail,
+    venue: { id: cfg.venueId, name: cfg.venueName, slug: cfg.venueSlug },
+    table: cfg.tableId || cfg.tableName
+      ? { id: cfg.tableId, label: cfg.tableName }
+      : null,
+    deviceId: cfg.deviceId,
     subscription: subscriptionManager.getStatus(),
-  });
+  };
 }
 
 // ── NetBird Management API helpers ───────────────────────────────────────────
@@ -1117,7 +2459,29 @@ function netbirdApiRequest(method, apiPath, body = null) {
  * cannot be found or the API token is not configured — the local wipe can still
  * proceed in that case.
  */
+/**
+ * REFUSES. A box never removes itself from NetBird.
+ *
+ * Decided 2026-11-17: once a box has enrolled, it stays on NetBird
+ * permanently — through deregistration, a factory reset, a change of owner,
+ * anything. NetBird is DigitalPool's management network, and the box that most
+ * needs reaching is the one being moved or reset. If a box genuinely has to
+ * leave, an admin removes the peer on the NetBird server, where the decision
+ * can be seen and undone.
+ *
+ * Left in place as a refusal rather than deleted so that anyone who goes
+ * looking for "how do I remove the peer" finds this answer instead of writing
+ * the call again.
+ */
 async function netbirdDeleteCurrentPeer() {
+  throw new Error(
+    "A box does not remove itself from NetBird. Remove the peer on the NetBird "
+    + "server if it genuinely has to leave."
+  );
+}
+
+/** The former body, kept only so the API shape is documented. @deprecated */
+async function _netbirdDeleteCurrentPeerDisabled() {
   let localIp;
   try {
     const st = await netbirdGetStatus();
@@ -1230,11 +2594,16 @@ function streamStartGate(username, config, sc) {
       registrationRequired: true,
     };
   }
-  const sub = subscriptionManager.gate();
-  if (!sub.allowed) {
-    console.log(`⛔ Stream start blocked — ${sub.code}`);
-    return { error: sub.message, subscriptionRequired: true, subscriptionCode: sub.code };
-  }
+  // Streaming no longer requires a subscription (Tim, 2026-11-11). Registration
+  // above is the bar; a registered camera streams whether or not the account
+  // holds a plan. subscriptionManager keeps checking and keeps reporting —
+  // Admin Settings still shows what the account has, and the UI still links to
+  // DigitalPool — it just no longer stops anything here.
+  //
+  // The package check below is deliberately left in place: it is a different
+  // question. "Does this account have a plan at all" is no longer asked; "does
+  // it have the package for the output modes our datacenter pays to receive"
+  // still is.
   // Output mode: RTSP/SRT Server reach DigitalPool's datacenter and need the
   // Advanced Streaming package.  RTMP push (and its YouTube/Facebook presets)
   // goes to the venue's own destination and is fine on any plan.
@@ -1284,6 +2653,9 @@ async function netbirdGetStatus() {
   return { ip, connected, raw: nb };
 }
 
+// Stream Destinations (YouTube, Facebook) for the admin page, kept on DigitalPool: restream.js
+registerRestreamRoutes(app, { requireAdmin, json: express.json(), loadRemoteConfig, getPrimaryMac });
+
 app.get("/api/remote/status", requireAdmin, async (req, res) => {
   try {
     // netbird status --json gives us everything we need
@@ -1317,6 +2689,9 @@ app.get("/api/setup/status", requireAdmin, async (req, res) => {
     registered,
     hasInternet,
     deviceName:   getDeviceName(),
+    // The product spelling, for anything a person reads.  getDeviceName() stays
+    // the canonical lowercase identifier the backend and NetBird know it by.
+    displayName:  getDisplayName(),
     ownerEmail:   cfg.ownerEmail   || "",
     venueName:    cfg.venueName    || "",
     venueId:      cfg.venueId      || "",
@@ -1526,6 +2901,33 @@ app.put("/api/branding/overlay", requireDpAdmin, express.json(), async (req, res
 //   • no venue        → { needVenue: true }
 // Per design: NetBird stays up even if verification fails (the peer is kept).
 // The password is used only for the cloud-function calls and is never persisted.
+/** Map a registerWith() refusal onto the HTTP shapes the web UI expects. */
+function sendRegistrationResult(res, result, { ip } = {}) {
+  switch (result.state) {
+    case "needVenue":
+      return res.json({ needVenue: true, ip: result.ip });
+    case "chooseVenue":
+      return res.json({ chooseVenue: true, venues: result.venues, ip: result.ip });
+    case "registered":
+      return res.json({
+        success: true, ip: result.ip, deviceName: result.deviceName,
+        ownerEmail: result.ownerEmail,
+        venueId: result.venue.id, venueName: result.venue.name, venueSlug: result.venue.slug,
+        deviceId: result.deviceId, subscription: result.subscription,
+      });
+    default: {
+      // No SUBSCRIPTION_REQUIRED any more — registering a camera does not
+      // depend on a plan (Tim, 2026-11-11). The web UI's no-subscription block
+      // is unreachable from here and has been removed with it.
+      if (result.code === "AUTH_FAILED") return res.status(401).json({ error: result.message });
+      if (result.code === "NO_INTERNET") return res.status(502).json({ error: result.message });
+      return res.status(500).json({ error: result.message });
+    }
+  }
+}
+
+// POST /api/setup/register — step 1 from the web UI.  A thin wrapper over
+// registerWith(), which the BLE path also calls, so the two cannot drift (§9.1).
 app.post("/api/setup/register", requireAdmin, express.json(), async (req, res) => {
   const email    = (req.body?.email || req.body?.ownerEmail || "").trim().toLowerCase();
   const password = req.body?.password || "";
@@ -1534,92 +2936,14 @@ app.post("/api/setup/register", requireAdmin, express.json(), async (req, res) =
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
     return res.status(400).json({ error: "Invalid email address" });
 
-  const deviceName = getDeviceName();
-  const macAddress = getPrimaryMac();
-
-  // 1. Join the VPN first so we have an IP to report to DigitalPool.
-  let ip;
   try {
-    ip = await ensureNetbirdUp();
+    return sendRegistrationResult(res, await registerWith({ email, password }));
   } catch (e) {
     return res.status(500).json({ error: e.message });
   }
-  if (!ip)
-    return res.status(500).json({ error: "NetBird did not receive an IP within 90 s. Check service logs." });
-
-  // Persist name + email + IP + MAC immediately (never the password) so they
-  // survive a crash mid-registration.  `registered` stays false until a venue
-  // is assigned.
-  const cfg = loadRemoteConfig();
-  cfg.deviceName = deviceName;
-  cfg.ownerEmail = email;
-  cfg.netbirdIp  = ip;
-  cfg.macAddress = macAddress;
-  saveRemoteConfig(cfg);
-
-  // 2. Verify credentials + fetch venues.
-  const localIp = await getLocalWanIp();
-  let verify;
-  try {
-    verify = await callDigitalPoolRegister({ action: "verify", email, password, deviceName, macAddress, netbirdIp: ip, local_ip: localIp });
-  } catch (e) {
-    return res.status(502).json({ error: `Could not reach DigitalPool registration service: ${e.message}` });
-  }
-
-  // A subscription refusal legitimately arrives as ok:false / 4xx, so the body
-  // is judged for subscription content FIRST.  Checking auth failure first sent
-  // "no subscription" back as "Invalid DigitalPool credentials" — the wrong
-  // message, and without the subscriptionRequired flag the UI needs to offer a
-  // way out.  A genuine auth error carries no subscription information and
-  // falls straight through.
-  if (refusedForSubscription(res, verify)) return;
-
-  if (verify.statusCode === 401 || verify.body?.ok === false)
-    return res.status(401).json({ error: verify.body?.error || "Invalid DigitalPool credentials" });
-  if (verify.statusCode >= 400)
-    return res.status(502).json({ error: verify.body?.error || `Registration service error (HTTP ${verify.statusCode})` });
-
-  // Credentials are good — record the account id for the recurring subscription check.
-  const verifiedUserId = verify.body?.user_id || verify.body?.userId || verify.body?.uid || "";
-  if (verifiedUserId) {
-    const c = loadRemoteConfig();
-    c.userId = verifiedUserId;
-    saveRemoteConfig(c);
-  }
-
-  // Normalise the venue list to { id, name } regardless of the field casing the
-  // function returns (venue_id/venue_name or id/name).
-  const rawVenues = Array.isArray(verify.body?.venues) ? verify.body.venues : [];
-  const venues = rawVenues.map(v => ({
-    id:   v.venue_id   || v.id   || "",
-    name: v.venue_name || v.name || "",
-    slug: v.venue_slug || v.slug || "",
-  })).filter(v => v.id);
-  const assignedVenueId = verify.body?.assigned_venue_id || verify.body?.assignedVenueId || null;
-
-  if (venues.length === 0)
-    return res.json({ needVenue: true, ip });
-
-  // Auto-select when there's exactly one venue, or one already assigned to this device.
-  let venueId = null, venueName = "", venueSlug = "";
-  const selected = assignedVenueId
-    ? venues.find(v => v.id === assignedVenueId)
-    : (venues.length === 1 ? venues[0] : null);
-  if (selected) {
-    venueId   = selected.id;
-    venueName = selected.name || "";
-    venueSlug = selected.slug || "";
-  }
-
-  if (!venueId)
-    return res.json({ chooseVenue: true, venues, ip });
-
-  // 3. Assign + finalize.
-  return finalizeRegistration(res, { email, password, venueId, venueName, venueSlug, deviceName, ip });
 });
 
 // POST /api/setup/register/venue — step 2, called when the operator picks a venue.
-// Body: { email, password, venueId }.  NetBird is already up from step 1.
 app.post("/api/setup/register/venue", requireAdmin, express.json(), async (req, res) => {
   const email     = (req.body?.email || "").trim().toLowerCase();
   const password  = req.body?.password  || "";
@@ -1629,19 +2953,12 @@ app.post("/api/setup/register/venue", requireAdmin, express.json(), async (req, 
   if (!email || !password || !venueId)
     return res.status(400).json({ error: "Email, password and venue are required" });
 
-  const deviceName = getDeviceName();
-
-  // NetBird should already be up from step 1 — fetch the current IP; bring it up
-  // again only as a fallback (e.g. daemon restarted between steps).
-  let ip = "";
-  try { const st = await netbirdGetStatus(); ip = st.ip || ""; } catch { /* not running */ }
-  if (!ip) {
-    try { ip = await ensureNetbirdUp(); } catch (e) { return res.status(500).json({ error: e.message }); }
+  try {
+    const result = await registerWith({ email, password }, { venueId, venueName, venueSlug });
+    return sendRegistrationResult(res, result);
+  } catch (e) {
+    return res.status(500).json({ error: e.message });
   }
-  if (!ip)
-    return res.status(500).json({ error: "NetBird IP unavailable — restart registration." });
-
-  return finalizeRegistration(res, { email, password, venueId, venueName, venueSlug, deviceName, ip });
 });
 
 app.post("/api/remote/enable", requireAdmin, express.json(), async (req, res) => {
@@ -1660,25 +2977,23 @@ app.post("/api/remote/enable", requireAdmin, express.json(), async (req, res) =>
     const setupKey      = process.env.NETBIRD_SETUP_KEY || "";
 
     if (force) {
-      // Re-register as a brand-new device (cloned SD card path).
+      // REFUSED since 2026-11-17. This used to stop the daemon, delete
+      // /var/lib/netbird/ and enrol a fresh peer — the "cloned SD card" case,
+      // where a box carries another box's identity.
       //
-      // Sequence:
-      //   1. Stop netbird daemon
-      //   2. Clear /var/lib/netbird/ (destroys node private key on disk)
-      //   3. Start daemon fresh (NeedsLogin state — will not auto-connect)
-      //   4. netbird up --setup-key=... → fresh peer registration in NetBird
-
-      console.log("🔄 Force re-register: stopping netbird daemon…");
-      await execAsync("sudo /usr/bin/systemctl stop netbird").catch(() => {});
-      await new Promise(r => setTimeout(r, 1000));
-
-      console.log("🔄 Force re-register: clearing node state…");
-      await execAsync("sudo rm -rf /var/lib/netbird/").catch(() => {});
-
-      console.log("🔄 Force re-register: starting fresh netbird daemon…");
-      await execAsync("sudo /usr/bin/systemctl start netbird").catch(() => {});
-      await new Promise(r => setTimeout(r, 2000));
-      console.log("🔄 Force re-register: daemon ready — running netbird up…");
+      // That case is real, but this is the wrong place to handle it: it is an
+      // admin endpoint that can be pointed at a perfectly healthy enrolled box,
+      // and the result is unrecoverable from the box itself. dp-firstboot.sh is
+      // where a cloned image sheds the identity it inherited, before the box has
+      // ever enrolled as itself. After that, the peer is permanent.
+      return res.status(409).json({
+        error:
+          "This camera will not re-enrol with a new NetBird peer. A box keeps its "
+          + "peer for life once enrolled. A cloned image sheds the identity it "
+          + "inherited on first boot (dp-firstboot.sh); if this box genuinely needs "
+          + "a new peer, remove the old one on the NetBird server first.",
+        code: "NETBIRD_PEER_IS_PERMANENT",
+      });
     }
 
     // Build the netbird up command.
@@ -1746,89 +3061,231 @@ app.post("/api/remote/disable", requireAdmin, async (req, res) => {
 // POST /api/remote/wipe — delete this peer from the NetBird server AND wipe
 // local identity, but do NOT run netbird up.  The UI then shows the registration
 // form so the user can submit fresh details via /api/setup/register.
+/**
+ * Everything a deregistration does ON THIS BOX, with no opinion about why.
+ *
+ * Three callers, deliberately sharing one implementation because getting a
+ * partial wipe is worse than not wiping: `/api/remote/wipe` (the web UI),
+ * `register.remove` over BLE, and the subscription check noticing the device
+ * was removed on the website (§9.5). Each decides *whether* to wipe; this
+ * decides *what* that means.
+ *
+ * Does NOT call the backend — the callers do that, because what they send and
+ * how they treat a refusal differ.
+ */
+async function wipeDeviceLocally({ reason = "deregistered" } = {}) {
+  const log = [];
+
+  // A deregistered device must not keep streaming, and streamStartGate() only
+  // blocks NEW streams — an already-running one would otherwise carry on.
+  if (streamController.isStreaming || streamController2.isStreaming) {
+    log.push("🔄 Stopping active stream(s) before deregister…");
+    try { await streamController.stopStream(); }  catch { /* not streaming */ }
+    try { await streamController2.stopStream(); } catch { /* not streaming */ }
+    log.push("✅ Stream(s) stopped");
+  }
+
+  // NetBird is deliberately LEFT ALONE (Tim, 2026-11-17).
+  //
+  // This used to delete the peer from the NetBird server, stop the daemon,
+  // `rm -rf /var/lib/netbird/` and restart it — so a deregistered box lost its
+  // peer identity and its address, came back as a new peer if it ever
+  // re-enrolled, and was unreachable in between. That is the opposite of what
+  // is wanted: NetBird is OUR management network, not the venue's, and a box
+  // being moved between accounts is exactly the one somebody needs to reach.
+  // The backend now keeps each box's last NetBird address permanently, keyed
+  // by MAC, which only works if the box is still answering at it.
+  //
+  // So removal wipes the DIGITALPOOL registration — remote.json, the
+  // subscription, the linked broadcast accounts — and nothing else. The peer,
+  // its key under /var/lib/netbird, the setup key in .env and the running
+  // daemon all survive, and re-registering to a different account reuses them.
+  log.push("🔗 NetBird left enrolled — the box stays reachable at the same address");
+
+  // Clear registered state + venue association.  Name/email/MAC are kept, for
+  // pre-fill and because the MAC is this box's identity either way.
+  const cfg = loadRemoteConfig();
+  cfg.registered   = false;
+  cfg.registeredAt = null;
+  cfg.venueId      = "";
+  cfg.venueName    = "";
+  cfg.venueSlug    = "";
+  cfg.deviceId     = "";
+  cfg.userId       = "";
+  cfg.tableId      = "";
+  cfg.tableName    = "";
+  saveRemoteConfig(cfg);
+  // The cached subscription belonged to the previous owner's account — drop it
+  // so the next registration decides the entitlement from scratch.
+  subscriptionManager.clear();
+
+  // The box holds no YouTube or Facebook sign-ins: Stream Destinations are kept on
+  // DigitalPool, per camera, and go with the camera's registration.
+
+  // Tell the BLE advertisement immediately rather than waiting for its
+  // 15-second refresh. The app decides which list a box belongs in from the
+  // advertised `registered` bit, so a box that still claims to be registered
+  // after a wipe belongs to no list at all — the backend no longer counts it
+  // among the owner's devices, and "Nearby Unregistered Boxes" filters it out.
+  if (bleBridge) {
+    bleBridge.lastBits = null;          // force a push even if nothing else moved
+    bleBridge._pushAdvState().catch(() => { /* advertising is best-effort */ });
+  }
+
+  log.push(`✅ Wipe complete (${reason}) — ready for re-registration`);
+  console.log(log.join("\n"));
+  return { log, cfg };
+}
+
+/**
+ * Ask the backend to remove this device's record.
+ *
+ * `credentials` is `{ idToken }` from the app, or `{}` for the web UI path
+ * which identifies the device by the stored email and ids instead. Returns
+ * `{ ok, statusCode, error }` and never throws.
+ */
+async function callBackendDeregister(credentials = {}) {
+  const cfg = loadRemoteConfig();
+  try {
+    const resp = await callDigitalPoolRegister({
+      action:     "deregister",
+      ...(credentials.idToken ? { idToken: credentials.idToken } : { email: cfg.ownerEmail || "" }),
+      deviceName: getDeviceName(),
+      macAddress: cfg.macAddress || getPrimaryMac(),
+      netbirdIp:  cfg.netbirdIp  || "",
+      venueId:    cfg.venueId    || "",
+      deviceId:   cfg.deviceId   || "",
+    });
+    const refused = resp.statusCode >= 400
+      || resp.body?.ok === false || resp.body?.success === false;
+    // `removedCount: 0` means the call succeeded and removed NOTHING.
+    //
+    // This is not hypothetical. The deregister action deployed on 2026-11-11
+    // ignores `idToken` completely and answers
+    //   200 {"success":true,"action":"deregister","removedCount":0,"removed":[]}
+    // to any caller, with any token, valid or not. Taking that as agreement
+    // would wipe the box locally while the venue kept the device — the exact
+    // split-brain the caller ordering exists to prevent — and, because
+    // register.* needs no grant, anyone in Bluetooth range could do it.
+    //
+    // So a removal is only believed when the backend says it removed
+    // something. A backend that does not report the field at all is trusted,
+    // since that is the older contract.
+    const removedNothing = typeof resp.body?.removedCount === "number"
+      && resp.body.removedCount === 0;
+    // …with one exception the backend states explicitly: the token verified,
+    // and there was no device row to remove because it had already gone (a
+    // removal done on the website). Without this, such a box could never be
+    // reset from the app at all — the guard above would refuse it forever.
+    //
+    // It is not a way round the guard: only a backend that verifies the token
+    // sends this field, and the version deployed on 2026-11-11 does not know
+    // it exists, so today it is never present and nothing is weakened.
+    const notRegisteredUpstream = resp.body?.notRegistered === true;
+    return {
+      ok: !refused && (!removedNothing || notRegisteredUpstream),
+      removedNothing: removedNothing && !notRegisteredUpstream,
+      notRegisteredUpstream,
+      statusCode: resp.statusCode,
+      error: resp.body?.error || resp.body?.message || "",
+    };
+  } catch (e) {
+    return { ok: false, statusCode: 0, error: e.message };
+  }
+}
+
+/**
+ * Remove this camera's registration at the app user's request (§9.6).
+ *
+ * The backend decides whether this person may: only the venue's owner or an
+ * active manager can remove a box, checked against the Firebase ID token. So
+ * the ordering here is the opposite of the web UI's — **nothing is wiped
+ * locally unless the backend agreed**. A box that wiped itself on a refusal
+ * would be deregistered on the device and still present in the venue, which is
+ * the worst of both and needs someone on site to undo.
+ *
+ * Returns { ok } or { ok: false, code, message }.
+ */
+async function removeRegistration(idToken) {
+  if (!isRegistered()) {
+    return { ok: false, code: "NOT_REGISTERED", message: "This camera is not registered." };
+  }
+  const dereg = await callBackendDeregister({ idToken });
+  if (!dereg.ok) {
+    if (dereg.removedNothing) {
+      console.warn("⛔ Deregister removed nothing upstream — refusing to wipe locally. "
+                 + "Either this account may not remove this camera, or the backend "
+                 + "does not yet verify ID tokens for deregister.");
+      return {
+        ok: false, code: "NOT_AUTHORIZED",
+        message: "This camera could not be removed. Only the owner or a manager of "
+               + "its venue can remove it.",
+      };
+    }
+    if (dereg.statusCode === 401) {
+      return {
+        ok: false, code: "AUTH_FAILED",
+        message: "That sign-in was not accepted. Sign in to the app again and retry.",
+      };
+    }
+    if (dereg.statusCode === 403) {
+      // The backend's own words name the venue; ours do not need to.
+      return {
+        ok: false, code: "NOT_AUTHORIZED",
+        message: "Only the owner or a manager of this camera's venue can remove it.",
+      };
+    }
+    console.warn(`⛔ Deregister refused (HTTP ${dereg.statusCode}): ${dereg.error}`);
+    return {
+      ok: false, code: "REGISTRATION_FAILED",
+      message: "The camera could not be removed. Try again, and contact DigitalPool support if it keeps failing.",
+    };
+  }
+  await wipeDeviceLocally({ reason: "removed from the app" });
+  return { ok: true };
+}
+
+/**
+ * DigitalPool says this device is no longer registered to any venue (§9.5).
+ *
+ * This is the only path by which a removal done on the WEBSITE ever reaches
+ * the box — nothing else calls home — and without it such a box advertises
+ * itself as registered indefinitely, landing in neither of the app's lists.
+ *
+ * Guarded hard, because it is the one destructive action a remote party can
+ * trigger: subscriptionManager only calls this on HTTP 200 with ok:true and a
+ * literal `device_registered: false`. A missing field, an outage, or any other
+ * answer means "do not know", and "do not know" never removes a camera. It is
+ * also serialised, so a check that overlaps a wipe cannot start a second one.
+ */
+let _selfWipeInFlight = null;
+function onRemovedUpstream() {
+  if (_selfWipeInFlight) return _selfWipeInFlight;
+  if (!isRegistered()) return Promise.resolve();
+  console.warn("⚠️  DigitalPool reports this device is no longer registered to a venue "
+             + "— it was removed on the website. Clearing local registration.");
+  _selfWipeInFlight = wipeDeviceLocally({ reason: "removed on DigitalPool" })
+    .catch((e) => console.error("❌ Self-wipe failed:", e.message))
+    .finally(() => { _selfWipeInFlight = null; });
+  return _selfWipeInFlight;
+}
+subscriptionManager.setOnDeviceRemoved(onRemovedUpstream);
+
 app.post("/api/remote/wipe", requireAdmin, async (req, res) => {
   const log = [];
   try {
-    // 0. Stop any active stream(s) first — a deregistered device must not keep
-    //    streaming, and streamStartGate() only blocks NEW streams (an already-
-    //    running one would otherwise continue after the wipe).
-    if (streamController.isStreaming || streamController2.isStreaming) {
-      log.push("🔄 Stopping active stream(s) before deregister…");
-      try { await streamController.stopStream(); }  catch { /* not streaming */ }
-      try { await streamController2.stopStream(); } catch { /* not streaming */ }
-      log.push("✅ Stream(s) stopped");
-    }
-
-    // 1. Remove the device record from DigitalPool via the cloud function
-    //    (identity-based deregister — no password).  Best-effort: a failure here
-    //    must not block the local + NetBird de-registration.  Done first, while
-    //    the stored identifiers are still available.
+    // Best-effort for the web UI: a backend refusal must not leave the box
+    // stuck registered to a venue the operator is standing in front of.
     const cfg0 = loadRemoteConfig();
     if (cfg0.deviceId || cfg0.macAddress || cfg0.netbirdIp) {
-      try {
-        const dereg = await callDigitalPoolRegister({
-          action:     "deregister",
-          email:      cfg0.ownerEmail || "",
-          deviceName: getDeviceName(),
-          macAddress: cfg0.macAddress || getPrimaryMac(),
-          netbirdIp:  cfg0.netbirdIp  || "",
-          venueId:    cfg0.venueId    || "",
-          deviceId:   cfg0.deviceId   || "",
-        });
-        if (dereg.statusCode >= 400 || dereg.body?.ok === false) {
-          log.push(`⚠️ DigitalPool deregister returned HTTP ${dereg.statusCode}: ${dereg.body?.error || "error"} — continuing local wipe`);
-        } else {
-          log.push("✅ Device removed from DigitalPool");
-        }
-      } catch (e) {
-        log.push(`⚠️ DigitalPool deregister failed: ${e.message} — continuing local wipe`);
-        console.warn("DigitalPool deregister:", e.message);
-      }
+      const dereg = await callBackendDeregister();
+      log.push(dereg.ok
+        ? "✅ Device removed from DigitalPool"
+        : `⚠️ DigitalPool deregister returned HTTP ${dereg.statusCode}: ${dereg.error || "error"} — continuing local wipe`);
     }
 
-    // 2. Delete from NetBird server (best-effort — needs NETBIRD_API_TOKEN)
-    try {
-      const deleted = await netbirdDeleteCurrentPeer();
-      log.push(deleted
-        ? `✅ Peer deleted from NetBird server (id: ${deleted})`
-        : "⚠️ Peer not found on server — may already be gone");
-    } catch (e) {
-      // Missing token or API error — warn but continue with local wipe
-      log.push(`⚠️ Server-side delete skipped: ${e.message}`);
-      console.warn("netbirdDeleteCurrentPeer:", e.message);
-    }
-
-    // 3. Stop daemon, clear local identity
-    log.push("🔄 Stopping netbird daemon…");
-    await execAsync("sudo /usr/bin/systemctl stop netbird").catch(() => {});
-    await new Promise(r => setTimeout(r, 1000));
-
-    log.push("🔄 Clearing local node state…");
-    await execAsync("sudo rm -rf /var/lib/netbird/").catch(e => {
-      throw new Error(`rm -rf /var/lib/netbird/ failed: ${e.stderr || e.message}`);
-    });
-
-    log.push("🔄 Starting fresh daemon…");
-    await execAsync("sudo /usr/bin/systemctl start netbird").catch(() => {});
-    await new Promise(r => setTimeout(r, 1500));
-
-    // 4. Clear registered state + venue association (the device no longer exists
-    //    on DigitalPool).  Keep name/email/MAC for pre-fill and identity.
-    const cfg = loadRemoteConfig();
-    cfg.registered   = false;
-    cfg.registeredAt = null;
-    cfg.venueId      = "";
-    cfg.venueName    = "";
-    cfg.venueSlug    = "";
-    cfg.deviceId     = "";
-    cfg.userId       = "";
-    saveRemoteConfig(cfg);
-    // The cached subscription belonged to the previous owner's account — drop it
-    // so the next registration decides the entitlement from scratch.
-    subscriptionManager.clear();
-
-    log.push("✅ Wipe complete — ready for re-registration");
-    console.log(log.join("\n"));
+    const { log: wipeLog, cfg } = await wipeDeviceLocally({ reason: "web UI" });
+    log.push(...wipeLog);
     res.json({ success: true, deviceName: cfg.deviceName, ownerEmail: cfg.ownerEmail, log });
   } catch (e) {
     console.error("❌ /api/remote/wipe error:", e.message);
@@ -3254,19 +4711,33 @@ app.get("/api/overlay/engine", requireAuth, (req, res) => {
 // account — the owner's own custom overlays plus public overlays for the venue.
 // Identity-based (no password), keyed on the identifiers stored in remote.json
 // during registration; same cloud function + client as register/deregister.
-let _overlayListCache = { at: 0, overlays: null };
+// Cached per camera, not per device. The list is camera-specific because a
+// venue can point each camera at a different tournament table, and the
+// mirrored overlay comes back in this answer — one shared cache would serve
+// camera 1's mirror to camera 2 for the next minute.
+const _overlayListCache = { 1: { at: 0, overlays: null }, 2: { at: 0, overlays: null } };
 const OVERLAY_LIST_TTL_MS = 60000;
-app.get("/api/overlays", async (req, res) => {
+/**
+ * The overlays this camera's account may use, from DigitalPool.
+ *
+ * Shared by the web route and the BLE §6.15 commands so the two cannot offer
+ * different sets — and, more importantly, so `overlay.set` validates against
+ * exactly what `overlay.list` was built from.
+ *
+ * Throws with a message an operator reads; the callers decide how to report it.
+ */
+async function fetchOverlayList(camIdx, { refresh = false } = {}) {
   const cfg = loadRemoteConfig();
   if (!cfg.registered) {
-    return res.json({ ok: false, error: "device not registered", overlays: [] });
+    const err = new Error("This camera is not registered to a DigitalPool account yet.");
+    err.bleCode = "NOT_REGISTERED";
+    err.notRegistered = true;
+    throw err;
   }
 
-  // Serve a recent cached list so re-opening the panel doesn't re-hit the function.
-  if (req.query.refresh !== "1"
-      && _overlayListCache.overlays
-      && Date.now() - _overlayListCache.at < OVERLAY_LIST_TTL_MS) {
-    return res.json({ ok: true, overlays: _overlayListCache.overlays, cached: true });
+  const cache = _overlayListCache[camIdx];
+  if (!refresh && cache.overlays && Date.now() - cache.at < OVERLAY_LIST_TTL_MS) {
+    return { overlays: cache.overlays, cached: true };
   }
 
   let result;
@@ -3275,30 +4746,58 @@ app.get("/api/overlays", async (req, res) => {
       action:     "listOverlays",
       ownerEmail: cfg.ownerEmail || "",
       venueId:    cfg.venueId    || "",
-      deviceId:   cfg.deviceId   || "",
+      // No deviceId: registration has never written one into remote.json, so
+      // this only ever sent "". The box is identified by its MAC, and the
+      // camera by `camera`.
+      camera:     camIdx,
       macAddress: cfg.macAddress || getPrimaryMac(),
     });
   } catch (e) {
     console.warn("listOverlays failed:", e.message);
-    return res.status(502).json({ ok: false, error: `Could not reach DigitalPool overlay service: ${e.message}`, overlays: [] });
+    const err = new Error(`Could not reach DigitalPool to list overlays: ${e.message}`);
+    err.bleCode = "NO_INTERNET";
+    err.upstream = true;
+    throw err;
   }
 
   if (result.statusCode >= 400 || result.body?.ok === false) {
-    return res.status(502).json({ ok: false, error: result.body?.error || `Overlay service error (HTTP ${result.statusCode})`, overlays: [] });
+    const err = new Error(result.body?.error || `Overlay service error (HTTP ${result.statusCode})`);
+    err.bleCode = "INTERNAL";
+    err.upstream = true;
+    throw err;
   }
 
-  // Normalize: keep only entries with a usable URL; default missing scope to public.
+  // Normalize: keep only entries with a usable URL; default missing scope to
+  // public. description and thumbnail_url are carried through for §6.15 — the
+  // web UI ignores them, and dropping them here meant the BLE list could not
+  // show what the backend already knew.
   const overlays = (Array.isArray(result.body?.overlays) ? result.body.overlays : [])
     .map((o) => ({
       id:    o.id ?? o.url ?? "",
       name:  o.name || o.title || o.url || "Overlay",
       url:   typeof o.url === "string" ? o.url.trim() : "",
       scope: o.scope === "mine" ? "mine" : "public",
+      ...(o.description ? { description: o.description } : {}),
+      ...(o.thumbnail_url ? { thumbnail_url: o.thumbnail_url } : {}),
     }))
     .filter((o) => o.url);
 
-  _overlayListCache = { at: Date.now(), overlays };
-  res.json({ ok: true, overlays });
+  _overlayListCache[camIdx] = { at: Date.now(), overlays };
+  return { overlays, cached: false };
+}
+
+app.get("/api/overlays", async (req, res) => {
+  // Which of this box's two cameras is asking. The backend resolves the mirror
+  // from (device, camera); omitting it made it fall back to the box's first
+  // camera, so camera 2 was handed camera 1's answer.
+  const camIdx = parseInt(req.query.cam) === 2 ? 2 : 1;
+  try {
+    const { overlays, cached } = await fetchOverlayList(camIdx, { refresh: req.query.refresh === "1" });
+    res.json({ ok: true, overlays, ...(cached ? { cached: true } : {}) });
+  } catch (e) {
+    if (e.notRegistered) return res.json({ ok: false, error: "device not registered", overlays: [] });
+    res.status(502).json({ ok: false, error: e.message, overlays: [] });
+  }
 });
 
 // API endpoint to get all controls
@@ -3683,6 +5182,9 @@ function _pollCameraPresence() {
       state.misses = 0;
       if (state.present === false) {
         console.log(`📷 [Cam${idx}] Camera is back at ${dev}`);
+        // A camera that dropped off USB has power-cycled and may have come
+        // back in its own AI mode. Give the node a moment to settle first.
+        setTimeout(() => getCam(idx).applyObsbotPolicy("apply", "camera reconnected"), 3000);
         alerts.sendAlert({
           eventClass: "camera",
           subject: `Camera ${idx} is back`,
@@ -4168,6 +5670,9 @@ app.post("/api/camera/source", requireAuth, async (req, res) => {
     if (camIdx === 2) cameraFormat2 = fmt; else cameraFormat = fmt;
     sc.captureFormat = fmt;
     console.log(`📹 [Cam${camIdx}] New USB camera: format=${fmt.toUpperCase()}, controls=${Object.keys(cam.discoveredControls || {}).join(", ")}`);
+    // A different camera may be an OBSBOT (or stop being one).
+    cam.obsbot = null;
+    await cam.applyObsbotPolicy("apply", "camera assigned to slot");
     // A different camera means a different PTZ verdict — and a stale "auto"
     // result from the previous device would gate the wrong controls.
     await refreshAllDetection(camIdx);
@@ -4246,7 +5751,7 @@ app.post("/api/camera/source", requireAuth, async (req, res) => {
     // Broadcast reverted camera capabilities to all clients.
     {
       const hwControls = cam.discoveredControls || cam.controls;
-      const ptzRanges = buildPtzRanges(hwControls);
+      const ptzRanges = buildPtzRanges(hwControls, cam);
       const controlRanges = buildControlRanges(hwControls);
       io.emit("cameraConfig", { cameraIndex: camIdx, success: true, config: cam.config, supportedControls: Object.keys(hwControls), ptzRanges, controlRanges, capabilities: resolveCapabilities(camIdx) });
     }
@@ -4287,7 +5792,7 @@ app.post("/api/camera/source", requireAuth, async (req, res) => {
   // page reload.  This mirrors what getCameraConfig emits on demand.
   {
     const hwControls = cam.discoveredControls || cam.controls;
-    const ptzRanges = buildPtzRanges(hwControls);
+    const ptzRanges = buildPtzRanges(hwControls, cam);
     const controlRanges = buildControlRanges(hwControls);
     io.emit("cameraConfig", { cameraIndex: camIdx, success: true, config: cam.config, supportedControls: Object.keys(hwControls), ptzRanges, controlRanges, capabilities: resolveCapabilities(camIdx) });
   }
@@ -4346,7 +5851,7 @@ app.post("/api/camera/reset", async (req, res) => {
   // resetToDefaults re-reads the control set, so re-run the PTZ guess with it.
   await refreshAllDetection(camIdx);
   const hwControls = cam.discoveredControls || cam.controls;
-  const ptzRanges = buildPtzRanges(hwControls);
+  const ptzRanges = buildPtzRanges(hwControls, cam);
   const controlRanges = buildControlRanges(hwControls);
   res.json({
     success: true,
@@ -5402,6 +6907,17 @@ const colorToInt = (colorName) => {
  * @param {number} [camIdx=1] Camera index (1 or 2)
  * @returns {string[]} Complete gst-launch-1.0 args
  */
+// The streamConfig keys the idle preview bakes into its text/clock elements.
+// A change to any of them needs a preview rebuild to show (see updateOverlay).
+const TEXT_OVERLAY_KEYS = [
+  "overlayEnabled", "overlayText", "titlePosition", "overlayPosition",
+  "titleFontSize", "titleColor", "titleBackground",
+  "overlayFontSize", "overlayColor", "overlayBackground",
+  "showTimestamp", "timestampPosition", "timestampFormat",
+  "timestampFontSize", "timestampColor", "timestampBackground",
+  "logoPath",
+];
+
 function buildIdlePreviewGstArgs(camIdx = 1) {
   const sc = getSC(camIdx);
   const config = sc.streamConfig;
@@ -6077,12 +7593,14 @@ io.on("connection", (socket) => {
   socket.on("pan", async (data) => {
     const camIdx = parseInt(data?.cameraIndex) === 2 ? 2 : 1;
     const { steps } = data;
+    // `unit`: hardware units per step, sent by a UI using fineStep (see buildPtzRanges).
+    const unit = Number(data?.unit) > 0 ? Number(data.unit) : null;
     // Respect panInverted flag — some cameras (e.g. Minrray) have the pan
     // motor wired opposite to the OBSBot convention used by the UI buttons.
     const panInverted = getSC(camIdx).streamConfig?.panInverted || false;
     const effectiveSteps = panInverted ? -steps : steps;
     console.log(`📡 Client ${socket.id} sent pan [Cam${camIdx}]: ${steps} steps${panInverted ? ' (inverted → ' + effectiveSteps + ')' : ''}`);
-    const result = await getCam(camIdx).pan(effectiveSteps);
+    const result = await getCam(camIdx).pan(effectiveSteps, unit);
     armAutoHome(camIdx, "pan");
     socket.emit("controlResult", result);
   });
@@ -6090,8 +7608,13 @@ io.on("connection", (socket) => {
   socket.on("tilt", async (data) => {
     const camIdx = parseInt(data?.cameraIndex) === 2 ? 2 : 1;
     const { steps } = data;
-    console.log(`📡 Client ${socket.id} sent tilt [Cam${camIdx}]: ${steps} steps`);
-    const result = await getCam(camIdx).tilt(steps);
+    const unit = Number(data?.unit) > 0 ? Number(data.unit) : null;
+    // Respect tiltInverted — for a camera mounted upside down (pair it with
+    // Invert Pan and the flips).
+    const tiltInverted = getSC(camIdx).streamConfig?.tiltInverted || false;
+    const effectiveTilt = tiltInverted ? -steps : steps;
+    console.log(`📡 Client ${socket.id} sent tilt [Cam${camIdx}]: ${steps} steps${tiltInverted ? ' (inverted → ' + effectiveTilt + ')' : ''}`);
+    const result = await getCam(camIdx).tilt(effectiveTilt, unit);
     armAutoHome(camIdx, "tilt");
     socket.emit("controlResult", result);
   });
@@ -6126,7 +7649,7 @@ io.on("connection", (socket) => {
 
     // Send the actual hardware min/max/step for pan and tilt so the client can
     // compute step sizes that match this camera's range and minimum motor step.
-    const ptzRanges = buildPtzRanges(hwControls);
+    const ptzRanges = buildPtzRanges(hwControls, cam);
     const controlRanges = buildControlRanges(hwControls);
 
     // Determine whether the camera hardware is actually present so the UI can
@@ -6153,6 +7676,9 @@ io.on("connection", (socket) => {
       controlRanges,
       capabilities: resolveCapabilities(camIdx),
       cameraPresent,
+      // { obsbot, model, usbId, supported, status: { aiMode, autoSleepSecs, ... } }
+      // or null before the camera has been checked.
+      obsbot: cam.obsbot,
     });
   });
 
@@ -6181,7 +7707,7 @@ io.on("connection", (socket) => {
     // resetToDefaults re-runs discoverControls — include the fresh hardware
     // control set and PTZ ranges so the UI refreshes its dim state too.
     const hwControls = cam.discoveredControls || cam.controls;
-    const ptzRanges = buildPtzRanges(hwControls);
+    const ptzRanges = buildPtzRanges(hwControls, cam);
     const controlRanges = buildControlRanges(hwControls);
     // Broadcast to all clients so other tabs/devices viewing the same camera
     // pick up the refreshed capabilities, mirroring the source-switch handler.
@@ -6351,6 +7877,7 @@ io.on("connection", (socket) => {
   socket.on("updateOverlay", async (overlayConfig) => {
     const camIdx = parseInt(overlayConfig?.cameraIndex) === 2 ? 2 : 1;
     const sc = getSC(camIdx);
+    const textBefore = Object.fromEntries(TEXT_OVERLAY_KEYS.map((k) => [k, sc.streamConfig[k]]));
     const result = sc.updateOverlay(overlayConfig);
 
     // Also update gameState with overlay configuration for node-graphics-stream.js
@@ -6508,14 +8035,10 @@ io.on("connection", (socket) => {
       // and both have to take what is already on screen away. Stopping the
       // producer deletes the overlay files, and the pipeline notices they are
       // gone on its next poll and clears the composition.
-      const why =
-        overlayConfig.remoteOverlayEnabled === false
-          ? "Remote overlay disabled"
-          : "No overlay selected";
-      console.log(`🛑 [Cam${camIdx}] ${why} — stopping the overlay renderer...`);
-      await camPuppeteer.stop();
-      if (camIdx === 2) puppeteerOverlay2 = null;
-      else puppeteerOverlay = null;
+      await stopOverlayProducer(
+        camIdx,
+        overlayConfig.remoteOverlayEnabled === false ? "Remote overlay disabled" : "No overlay selected"
+      );
     }
 
     // Broadcast state and write JSON (never render local scoreboard HTML)
@@ -6525,22 +8048,29 @@ io.on("connection", (socket) => {
       fs.writeFileSync('/tmp/graphics-overlay-state.json', JSON.stringify(gameState, null, 2));
     } catch (err) { /* ignore */ }
 
-    // Debounced idle preview restart when overlay changes (per camera)
-    if (!sc.isStreaming && !wantsRemote) {
-      if (camIdx === 2) {
-        clearTimeout(idlePreviewRestartTimer2);
-        idlePreviewRestartTimer2 = setTimeout(async () => {
-          await startPersistentIdlePreview(2);
-          io.emit("refreshIdlePreview", { cameraIndex: 2 });
-        }, 800);
-      } else {
-        clearTimeout(idlePreviewRestartTimer);
-        idlePreviewRestartTimer = setTimeout(async () => {
-          console.log(`📋 Debounce fired — restarting idle preview with updated overlay settings`);
-          await startPersistentIdlePreview(1);
-          io.emit("refreshIdlePreview", { cameraIndex: 1 });
-        }, 800);
-      }
+    // Debounced idle preview rebuild when the title or timestamp changes.
+    //
+    // The idle preview bakes its textoverlay/clockoverlay elements in at build
+    // time — only the web overlay's PNG hot-swaps — so a change to the title,
+    // timestamp or their formatting shows nothing until the preview is rebuilt.
+    // This used to be skipped whenever a web overlay was selected (i.e. on
+    // nearly every box), and it called startPersistentIdlePreview() directly,
+    // which no-ops while another start is in flight. rebuildIdlePreview()
+    // drains that queue first so the rebuild cannot be dropped.
+    const textChanged = TEXT_OVERLAY_KEYS.some(
+      (k) => JSON.stringify(textBefore[k]) !== JSON.stringify(sc.streamConfig[k])
+    );
+    if (!sc.isStreaming && (textChanged || !wantsRemote)) {
+      if (camIdx === 2) clearTimeout(idlePreviewRestartTimer2);
+      else clearTimeout(idlePreviewRestartTimer);
+      const t = setTimeout(() => {
+        if (sc.isStreaming) return;   // a stream took over; its pipeline draws the text
+        rebuildIdlePreview(camIdx, "Title/timestamp settings changed").catch((e) =>
+          console.error(`⚠️  [Cam${camIdx}] Idle preview rebuild failed:`, e.message)
+        );
+      }, 800);
+      if (camIdx === 2) idlePreviewRestartTimer2 = t;
+      else idlePreviewRestartTimer = t;
     }
 
     socket.emit("overlayResult", result);
@@ -6644,7 +8174,11 @@ server.listen(PORT, async () => {
     // "all readers disconnected" / "reader disconnected" / "shutdown" are how a
     // recording is SUPPOSED to end. Anything else ended it against our wishes —
     // ffmpeg dying mid-match, or the disk filling up.
-    const expected = /readers? disconnected|shutdown|disabled|manual/i.test(rec.reason || "");
+    //
+    // A split ("split at 60 min", "split manually") is also one of ours: the
+    // recorder closes the file on purpose and opens the next in the same
+    // breath, so there is nothing to tell anyone about.
+    const expected = /readers? disconnected|shutdown|disabled|manual|^split\b/i.test(rec.reason || "");
     if (expected) return;
     const gb = (rec.bytes / 1073741824).toFixed(2);
     alerts.sendAlert({
@@ -6672,6 +8206,8 @@ server.listen(PORT, async () => {
   streamAudience.start();
   // Recurring subscription verification (first attempt ~90 s after boot).
   subscriptionManager.start();
+  // Stream Destinations are on DigitalPool now: delete the box's old sign-ins, if any
+  removeLegacyAccounts();
   console.log(`Camera device: ${CAMERA_DEVICE}`);
   console.log(`Access the interface at http://localhost:${PORT}`);
 
@@ -6839,6 +8375,15 @@ server.listen(PORT, async () => {
   bootComplete = true;
   console.log("🏁 Boot sequence complete — idle preview is live");
   startCameraPresenceMonitor();
+  camera.startObsbotWatch();
+  camera2.startObsbotWatch();
+  // Fine pan/tilt (OBSBOT SDK) comes up a few seconds after the camera does;
+  // hand an open page the finer step when it does.
+  for (const [idx, cam] of [[1, camera], [2, camera2]]) {
+    cam.onFinePtzReady = () => io.emit("ptzRanges", {
+      cameraIndex: idx, ptzRanges: buildPtzRanges(cam.discoveredControls || cam.controls, cam),
+    });
+  }
   io.emit("refreshIdlePreview");
 
   // Apply camera config and PTZ in the background — doesn't block video
@@ -7639,6 +9184,10 @@ async function _gracefulShutdown() {
 // TimeoutStopSec=10 in the service file gives us a 3 s buffer before systemd
 // SIGKILLs the entire cgroup.
 function _startShutdown() {
+  // Close the BLE socket first and synchronously: the daemon notices straight
+  // away, starts answering UNAVAILABLE, and a phone sees an honest error
+  // instead of a request that never comes back.
+  try { if (bleBridge) bleBridge.stop(); } catch (_) { /* shutting down */ }
   setTimeout(() => {
     console.error("⚠️  Shutdown deadline exceeded — forcing exit");
     process.exit(1);

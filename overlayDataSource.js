@@ -91,6 +91,14 @@ async function graphql(query, variables) {
 //   /venues/:venueSlug/tables/:tableSlug/overlays/:overlayId
 //   /events/:eventSlug/tables/:tableSlug/overlays/:overlayId
 //   /tournaments/:tournamentSlug/tables/:tableSlug/overlays/:overlayId
+// NOT matched, deliberately: `.../overlays/std-duocast_scoreboard`. A standard
+// overlay is a built-in layout held in the web app's code rather than a row in
+// user_overlays, so there is no canvas to fetch — drawing one locally would
+// mean vendoring all 31 layouts into this repo and keeping them in step with
+// examples.js, and a layout that drifted would render wrong rather than not at
+// all. Those URLs therefore fall through to Chromium, which is correct but not
+// free: a venue on a standard overlay keeps paying the browser's CPU. Revisit
+// if standard overlays turn out to be common in the field.
 const ROUTE = /\/(venues|events|tournaments)\/([^/]+)\/tables\/([^/]+)\/overlays\/(\d+)\/?$/;
 const MODE_FOR = { venues: "venue", events: "event", tournaments: "tournament" };
 
@@ -137,7 +145,9 @@ const Q_TOURNAMENT = `
   query DeviceTournament($slug: String!) {
     tournaments(where: { slug: { _eq: $slug } }, limit: 1) {
       id name slug logo avatar game_type winners_race_to losers_race_to
-      tournament_stage_format stages { id winners_race_to losers_race_to }
+      tournament_type tournament_format enable_match_clock match_time_limit
+      tournament_stage_format
+      stages { id number status tournament_type tournament_format winners_race_to losers_race_to }
       venue { id name city region }
     }
   }`;
@@ -145,13 +155,14 @@ const Q_TOURNAMENT = `
 // Mirrors GET_TOURNAMENT_STREAM_TABLE_OVERLAY_QUERY, trimmed to the fields the
 // binding actually reads.
 const Q_TABLE_MATCH = `
-  query DeviceTableMatch($tournament_id: Int!, $table_slug: String!) {
-    pool_tables(where: { tournament_id: { _eq: $tournament_id }, slug: { _eq: $table_slug } }, limit: 1) {
+  query DeviceTableMatch($tournament_id: Int!, $table_id: Int!) {
+    pool_tables(where: { tournament_id: { _eq: $tournament_id }, id: { _eq: $table_id } }, limit: 1) {
       id slug label
       user { id city region }
       venue { id name city region }
       tournament_match_table(where: { status: { _eq: IN_PROGRESS } }, order_by: { updated_at: desc }, limit: 1) {
-        id identifier status scheduled_time start_time end_time updated_at stage_id
+        id identifier status scheduled_time start_time end_time updated_at stage_id stage_number
+        round is_semi_finals is_finals is_consolidation_finals
         challenger1_name challenger1_country challenger1_score challenger1_points
         challenger1_race_to challenger1_skill_level challenger1_is_playing
         challenger2_name challenger2_country challenger2_score challenger2_points
@@ -220,13 +231,16 @@ const Q_VENUE_TABLE = `
   }
   fragment VenueTableTournament on tournaments {
     id name slug event_id logo avatar game_type winners_race_to losers_race_to
-    tournament_stage_format stages { id winners_race_to losers_race_to }
+    tournament_type tournament_format enable_match_clock match_time_limit
+    tournament_stage_format
+    stages { id number status tournament_type tournament_format winners_race_to losers_race_to }
     venue { id name city region }
     pool_tables(where: { slug: { _eq: $table_slug } }) {
       id slug label
       user { id city region }
       ${TABLE_MATCHES} {
-        id identifier status scheduled_time start_time end_time updated_at stage_id
+        id identifier status scheduled_time start_time end_time updated_at stage_id stage_number
+        round is_semi_finals is_finals is_consolidation_finals
         challenger1_name challenger1_country challenger1_score challenger1_points
         challenger1_race_to challenger1_skill_level challenger1_is_playing
         challenger2_name challenger2_country challenger2_score challenger2_points
@@ -273,8 +287,8 @@ const Q_VENUE_PROBE = `
   }`;
 
 const Q_TOURNAMENT_PROBE = `
-  query DeviceTournamentProbe($tournament_id: Int!, $table_slug: String!) {
-    pool_tables(where: { tournament_id: { _eq: $tournament_id }, slug: { _eq: $table_slug } }, limit: 1) {
+  query DeviceTournamentProbe($tournament_id: Int!, $table_id: Int!) {
+    pool_tables(where: { tournament_id: { _eq: $tournament_id }, id: { _eq: $table_id } }, limit: 1) {
       id
       tournament_match_table(where: { status: { _eq: IN_PROGRESS } },
                              order_by: { updated_at: desc }, limit: 1) { id updated_at }
@@ -338,10 +352,17 @@ const EMPTY_BINDING = {
   // there even when the table is empty. ad_center elements set to "Automatic"
   // read it. Mirrors withBindingVenue() in sampleBinding.js.
   venue: { id: null },
-  tournament: { id: null, name: "", slug: "", location: "", logo: null, game_type: "", winners_race_to: null, losers_race_to: null },
+  tournament: {
+    id: null, name: "", slug: "", location: "", logo: null, game_type: "",
+    winners_race_to: null, losers_race_to: null,
+    // The bracket format a round is named against, and the event's match clock.
+    tournament_type: "", enable_match_clock: false, match_time_limit: null,
+  },
   table: { id: null, slug: "", label: "" },
   match: {
     identifier: "", race_to: null, status: "", scheduled_time: null, start_time: null, end_time: null,
+    round: null, is_semi_finals: false, is_finals: false, is_consolidation_finals: false,
+    game_type_key: null,
     challenger1_name: "", challenger1_country: "", challenger1_score: "", challenger1_points: "",
     challenger1_race_to: "", challenger1_skill_level: "", challenger1_avatarImg: null, challenger1_is_playing: false,
     challenger2_name: "", challenger2_country: "", challenger2_score: "", challenger2_points: "",
@@ -402,6 +423,47 @@ function raceSettingsFor(tournament, match) {
   return { winners_race_to: pick("winners_race_to"), losers_race_to: pick("losers_race_to") };
 }
 
+/**
+ * The stage a live match belongs to. Port of resolveBindingStage() in
+ * sampleBinding.js: by the match's stage id, then its stage number, otherwise
+ * the stage running now.
+ *
+ * raceSettingsFor() deliberately does NOT use this — it is a port of a
+ * different web function (getMatchRaces' resolveRaceSettings), which only
+ * matches by stage_id and treats a multi-stage tournament's top-level columns
+ * as stale. Keeping them separate keeps each faithful to its own original.
+ */
+function bindingStage(tournament, match) {
+  const stages = (tournament && tournament.stages) || [];
+  if (!Array.isArray(stages) || !stages.length) return null;
+  if (match) {
+    if (match.stage_id != null) {
+      const byId = stages.find((st) => st && st.id === match.stage_id);
+      if (byId) return byId;
+    }
+    if (match.stage_number != null) {
+      const byNumber = stages.find((st) => st && String(st.number) === String(match.stage_number));
+      if (byNumber) return byNumber;
+    }
+  }
+  return stages.find((st) => st && st.status === "IN_PROGRESS")
+    || stages.find((st) => st && st.status !== "COMPLETED")
+    || stages[stages.length - 1];
+}
+
+/**
+ * The bracket format a match's round is named against. Port of
+ * resolveTournamentFormat(): a tournament run in stages keeps its format on
+ * each stage, the same way it keeps its races there, so the match's stage wins
+ * and the tournament-level column is the fallback.
+ */
+function tournamentFormatFor(tournament, match) {
+  if (!tournament) return "";
+  const stage = bindingStage(tournament, match);
+  return (stage && (stage.tournament_type || stage.tournament_format))
+    || tournament.tournament_type || tournament.tournament_format || "";
+}
+
 function buildBinding(tournament, table, match) {
   if (!tournament && !table && !match) return EMPTY_BINDING;
   const location = locationFor(tournament, table);
@@ -417,6 +479,9 @@ function buildBinding(tournament, table, match) {
           game_type: gameTypeLabel(tournament.game_type),
           winners_race_to: races.winners_race_to,
           losers_race_to: races.losers_race_to,
+          tournament_type: tournamentFormatFor(tournament, match),
+          enable_match_clock: tournament.enable_match_clock === true,
+          match_time_limit: tournament.match_time_limit != null ? Number(tournament.match_time_limit) : null,
         }
       : { ...EMPTY_BINDING.tournament, location: location || "" },
     table: table ? { id: table.id, slug: table.slug, label: table.label } : EMPTY_BINDING.table,
@@ -424,6 +489,17 @@ function buildBinding(tournament, table, match) {
       ? {
           identifier: match.identifier,
           race_to: match.race_to,
+          // A casual match has no bracket, so these stay null/false there and
+          // match_round draws nothing — which is what it should do.
+          // The RAW game-type enum, not the label tournament.game_type carries.
+          // A "Ball count only" Points element reads it to tell one pocket and
+          // bank pool — where points ARE the ball count — from 9-ball, where
+          // they sit at 0 and the element should stay off.
+          game_type_key: (tournament && tournament.game_type) || match.game_type || null,
+          round: match.round != null ? match.round : null,
+          is_semi_finals: Boolean(match.is_semi_finals),
+          is_finals: Boolean(match.is_finals),
+          is_consolidation_finals: Boolean(match.is_consolidation_finals),
           status: match.status,
           scheduled_time: match.scheduled_time,
           start_time: match.start_time,
@@ -458,7 +534,16 @@ function buildBinding(tournament, table, match) {
  */
 function withBindingVenue(binding, venueId) {
   const id = parseInt(venueId, 10);
-  return { ...binding, venue: { id: Number.isFinite(id) && id > 0 ? id : null } };
+  return {
+    ...binding,
+    venue: {
+      id: Number.isFinite(id) && id > 0 ? id : null,
+      // The overlay URL was resolved and this is its answer, including when the
+      // answer is "no venue". Ad Center needs to tell that apart from a binding
+      // that was never asked — see resolveAdVenueId().
+      resolved: true,
+    },
+  };
 }
 
 // The tournament record — name, logo, game type, race lengths — is not
@@ -479,9 +564,92 @@ async function tournamentBySlug(slug) {
   return tournament;
 }
 
-/** Drop a cached tournament record so the next read goes to DigitalPool. */
+/**
+ * Drop a cached tournament record so the next read goes to DigitalPool. The
+ * resolved tables go with it: this is the operator's "the overlay has stopped
+ * following the table" button, and a table whose row was deleted and recreated
+ * is one of the ways that happens. The cache holds a handful of entries, so
+ * clearing all of it costs one extra query on the next read.
+ */
 function forgetTournament(slug) {
   _tournamentCache.delete(slug);
+  _tableCache.clear();
+}
+
+// ── Which table is this overlay for? ────────────────────────────────────────
+//
+// The URL names a table by slug, but the thing that produced the URL did not
+// always have a slug to use. A table mirrored onto a camera is identified by
+// its LABEL ("Table 7"), and the website turns a label into a URL segment with
+// the same slugify it uses everywhere else. Querying `slug: { _eq: ... }` with
+// a slugified label therefore matched nothing, and a table whose slug column is
+// null could never be matched by slug at all.
+//
+// Both failures look identical from outside: the query succeeds, returns no
+// row, and the overlay draws the blank-but-valid binding an empty table
+// produces. An overlay pointed at the wrong table and an overlay pointed at an
+// idle table are the same picture, so this is resolved once, explicitly, and
+// everything downstream keys on the table's id.
+const Q_TOURNAMENT_TABLES = `
+  query DeviceTournamentTables($tournament_id: Int!) {
+    pool_tables(where: { tournament_id: { _eq: $tournament_id } }, order_by: { id: asc }) {
+      id slug label
+    }
+  }`;
+
+// The website's slugify, with the SAME options getVenueCameras.js passes —
+// which is where the mirrored table's URL segment is produced.
+//
+// The real package is vendored (vendor/slugify.js, v1.6.6, MIT) rather than
+// reimplemented because the obvious reimplementation is subtly wrong: slugify
+// substitutes from a character map before applying `remove` (so "&" becomes
+// "and" and "$" becomes "dollar"), turns a literal "-" into a space, folds
+// accents, and collapses runs of whitespace. Hand-rolled, "Table  3" and
+// "Table - 4" both resolve to nothing, and nothing is indistinguishable here
+// from an idle table.
+const slugify = require("./vendor/slugify.js");
+const SLUGIFY_OPTS = { replacement: "-", remove: /[*+~.,()"#!:\/@]/g, lower: true };
+function slugifyLabel(label) {
+  if (!label) return "";
+  return slugify(String(label), SLUGIFY_OPTS);
+}
+
+const _tableCache = new Map();        // `${tournamentId}:${requested}` → { at, table }
+const TABLE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * The pool_tables row a tournament overlay URL's table segment refers to, or
+ * null when the tournament has no such table.
+ *
+ * Tried in order of how sure the answer is: an exact slug, then a label that
+ * slugifies to what was asked for, then a slug that does. Resolution is cached
+ * for TABLE_TTL_MS; pass `{ refresh: true }` to re-read, which the callers do
+ * when a lookup by the cached id finds no row — tournament tables can be
+ * deleted and recreated with new ids, and a stale id is another silent blank.
+ */
+async function tournamentTable(tournamentId, requested, { refresh = false } = {}) {
+  const key = `${tournamentId}:${requested}`;
+  if (!refresh) {
+    const hit = _tableCache.get(key);
+    if (hit && Date.now() - hit.at < TABLE_TTL_MS) return hit.table;
+  }
+  const d = await graphql(Q_TOURNAMENT_TABLES, { tournament_id: tournamentId });
+  const rows = d.pool_tables || [];
+  // `want` is empty only for an empty segment, and an empty slugified label
+  // would then match the first table with no label at all — a wrong table is
+  // worse than no table, so the fallbacks are skipped in that case.
+  const want = slugifyLabel(requested);
+  const table =
+    rows.find((t) => t.slug === requested) ||
+    (want && rows.find((t) => slugifyLabel(t.label) === want)) ||
+    (want && rows.find((t) => slugifyLabel(t.slug) === want)) ||
+    null;
+  if (table && table.slug !== requested) {
+    console.log(`🎱 Overlay table '${requested}' resolved by label to `
+      + `'${table.label || table.slug || table.id}' (id ${table.id})`);
+  }
+  _tableCache.set(key, { at: Date.now(), table });
+  return table;
 }
 
 // The same probe documents, as subscriptions. Derived from the query text
@@ -556,7 +724,14 @@ async function probeLive(parsed) {
     throw new Error(`overlay mode '${parsed.mode}' not implemented locally`);
   }
   const tournament = await tournamentBySlug(parsed.slug);
-  const d = await graphql(Q_TOURNAMENT_PROBE, { tournament_id: tournament.id, table_slug: parsed.tableSlug });
+  let known = await tournamentTable(tournament.id, parsed.tableSlug);
+  if (!known) return { active: false };
+  let d = await graphql(Q_TOURNAMENT_PROBE, { tournament_id: tournament.id, table_id: known.id });
+  if (!(d.pool_tables && d.pool_tables[0])) {
+    known = await tournamentTable(tournament.id, parsed.tableSlug, { refresh: true });
+    if (!known) return { active: false };
+    d = await graphql(Q_TOURNAMENT_PROBE, { tournament_id: tournament.id, table_id: known.id });
+  }
   return probeVerdict(parsed, d);
 }
 
@@ -576,10 +751,14 @@ async function watchLive(parsed, onActive) {
     variables = { venue_slug: parsed.slug, table_slug: parsed.tableSlug };
   } else if (parsed.mode === "tournament") {
     query = asSubscription(Q_TOURNAMENT_PROBE);
-    // Resolving the tournament is a one-off query; the id is then fixed for the
-    // life of the subscription.
+    // Resolving the tournament and its table are one-off queries; the ids are
+    // then fixed for the life of the subscription. A table that cannot be
+    // resolved throws, which the caller already handles by polling instead —
+    // and polling re-resolves, so a table created later is picked up.
     const tournament = await tournamentBySlug(parsed.slug);
-    variables = { tournament_id: tournament.id, table_slug: parsed.tableSlug };
+    const known = await tournamentTable(tournament.id, parsed.tableSlug);
+    if (!known) throw new Error(`table '${parsed.tableSlug}' not found in tournament '${parsed.slug}'`);
+    variables = { tournament_id: tournament.id, table_id: known.id };
   } else {
     throw new Error(`overlay mode '${parsed.mode}' not implemented locally`);
   }
@@ -615,7 +794,22 @@ async function fetchBinding(parsed) {
   }
   const tournament = await tournamentBySlug(parsed.slug);
 
-  const d = await graphql(Q_TABLE_MATCH, { tournament_id: tournament.id, table_slug: parsed.tableSlug });
+  // No such table in this tournament: the same blank-but-valid binding an idle
+  // table produces, which is what this has always returned for an unmatched
+  // slug. The renderer draws the layout with no match in it.
+  let known = await tournamentTable(tournament.id, parsed.tableSlug);
+  if (!known) return withBindingVenue(buildBinding(tournament, null, null),
+    (tournament.venue && tournament.venue.id) || null);
+
+  let d = await graphql(Q_TABLE_MATCH, { tournament_id: tournament.id, table_id: known.id });
+  // The id resolved earlier no longer exists — re-resolve once rather than
+  // draw a blank overlay for the rest of the TTL.
+  if (!(d.pool_tables && d.pool_tables[0])) {
+    known = await tournamentTable(tournament.id, parsed.tableSlug, { refresh: true });
+    d = known
+      ? await graphql(Q_TABLE_MATCH, { tournament_id: tournament.id, table_id: known.id })
+      : { pool_tables: [] };
+  }
   const table = d.pool_tables && d.pool_tables[0];
   const match = table && table.tournament_match_table && table.tournament_match_table[0];
   // resolveOverlayVenueId() takes the tournament's venue in this mode. The
@@ -710,5 +904,5 @@ module.exports = {
   graphqlUrl,
   EMPTY_BINDING,
   SUPPORTED_MODES,
-  _internals: { graphql, gameTypeLabel, locationFor, venueLabel },
+  _internals: { graphql, gameTypeLabel, locationFor, venueLabel, slugifyLabel },
 };

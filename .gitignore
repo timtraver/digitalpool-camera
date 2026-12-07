@@ -147,8 +147,12 @@ table-names.json
 # Overlay conformance harness (dev tooling — generated artifacts)
 tools/overlay-conformance/node_modules/
 tools/overlay-conformance/out/
+tools/overlay-conformance/out-idle/
 tools/overlay-conformance/reference/out/
 
 # Python bytecode (regenerated on import; a stale copy here just churns commits)
 __pycache__/
 *.pyc
+
+# obsbot-ctl is built on each box from the committed OBSBOT SDK (tools/obsbot/build.sh).
+vendor/obsbot-sdk/bin/

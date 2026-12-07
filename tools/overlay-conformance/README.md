@@ -27,12 +27,29 @@ Three corpora:
 |---|---|
 | *(default)* | the 14 built-in layouts in `overlay-builder/data/examples.js` |
 | `--db` | every overlay the device can actually read from DigitalPool — what venues really run |
-| `--kitchen` | a synthetic layout containing **all 20 element types**, so no type is scored only by hoping an example happened to use it |
+| `--kitchen` | a synthetic layout containing **every element type the builder defines**, read from `ELEMENT_TYPES` rather than listed, so a type added to the builder cannot quietly go unscored |
 | `--all` | `--db` + `--kitchen` |
 
 Bindings come from the builder's `SAMPLE_BINDING`, enriched with real avatar and
 logo URLs so image-bearing types are actually exercised rather than drawing empty
 placeholders.
+
+## Between matches
+
+`run.mjs` scores a table with a live match on it, because every binding in
+every corpus carries one. A venue box spends most of its day in the other
+state, and the elements that are supposed to *disappear* there (`matchOnly`,
+`ballCountOnly`) are invisible to a run that never reaches it.
+
+```bash
+node run.mjs            # leaves inflated canvases in out/
+node idle-check.mjs     # re-captures them against an EMPTY binding
+```
+
+This is how the idle-table bug was found: before `showsElement` was ported the
+device drew the complete scoreboard — names, zeroed scores, the lot — where the
+web app draws nothing, and the two sides differed by 86.5% of ink. Both now
+agree exactly.
 
 ## Running it
 

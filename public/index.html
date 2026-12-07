@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>DuoCast Camera Control - DigitalPool</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=2" />
   </head>
   <body>
     <div class="container">
@@ -378,6 +378,10 @@
                     <label for="panInverted" style="font-size:11px">Invert Pan</label>
                     <input type="checkbox" id="panInverted" />
                   </div>
+                  <div class="control-item" style="margin-top:4px;justify-content:center">
+                    <label for="tiltInverted" style="font-size:11px">Invert Tilt</label>
+                    <input type="checkbox" id="tiltInverted" />
+                  </div>
                   <div class="control-item" style="margin-top:8px;justify-content:center">
                     <label for="autoHomeMinutes" style="font-size:11px"
                            title="Return the camera to its saved Home position after this long with no pan, tilt or zoom. 0 = never.">Auto Home (min)</label>
@@ -574,8 +578,6 @@
                 <option value="rtsp">RTSP Server</option>
                 <option value="srt">SRT Server</option>
                 <option value="rtmp">RTMP Push</option>
-                <option value="youtube">YouTube Live</option>
-                <option value="facebook">Facebook Live</option>
               </select>
             </div>
             <!-- Filled by applyProtocolLocks() when the plan does not include
@@ -595,7 +597,8 @@
               <div id="connectionInfoExtra" class="connection-info-extra"></div>
             </div>
 
-            <!-- Destination field — shown for RTMP Push and YouTube Live modes -->
+            <!-- Destination field — shown for RTMP Push. YouTube and Facebook are set up under
+                 Stream Destinations below, and DigitalPool restreams the camera there. -->
             <div id="destinationRow" class="control-item" style="display: none;">
               <label id="destinationLabel">Destination:</label>
               <input
@@ -614,29 +617,6 @@
                 "
               />
             </div>
-            <!-- Stream Key field — only shown in YouTube Live mode -->
-            <div id="youtubeKeyRow" class="control-item" style="display:none;">
-              <label for="youtubeStreamKey">Stream Key:</label>
-              <input
-                type="password"
-                id="youtubeStreamKey"
-                placeholder="xxxx-xxxx-xxxx-xxxx-xxxx"
-                autocomplete="off"
-                style="
-                  flex: 1;
-                  padding: 5px;
-                  border: 1px solid rgba(18, 199, 255, 0.3);
-                  border-radius: 5px;
-                  background: rgba(6, 16, 27, 0.8);
-                  color: rgba(255, 255, 255, 0.85);
-                  font-family: monospace;
-                  font-size: 12px;
-                "
-              />
-              <button id="toggleYoutubeKey" class="btn-icon-small" title="Show / hide stream key" style="margin-left:4px;">👁</button>
-            </div>
-            <!-- Hint text populated dynamically by updateConnectionInfo() for YouTube / Facebook -->
-            <div id="youtubeKeyHint" style="display:none; font-size:10px; color:rgba(255,255,255,0.38); margin-top:3px; line-height:1.5;"></div>
 
             <div class="control-item">
               <label>Resolution:</label>
@@ -770,6 +750,19 @@
               <span id="streamStatusDot" class="status-dot"></span>
               <span id="streamStatusText">⏹ Not Streaming</span>
             </div>
+
+            <!-- Stream Destinations: where this camera's matches go. Kept on DigitalPool
+                 (the same settings as the app's box screen), filled by restream.js. -->
+            <div id="restreamPanel" class="restream-panel">
+              <div class="restream-heading">
+                <span>Stream Destinations</span>
+                <button type="button" id="restreamReload" class="restream-reload" title="Reload from DigitalPool" aria-label="Reload Stream Destinations">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                </button>
+              </div>
+              <div id="restreamRows"></div>
+              <div id="restreamNote" class="restream-note" style="display:none"></div>
+            </div>
           </div><!-- /.control-group -->
           </div><!-- /.settings-card-body (stream server) -->
 
@@ -793,8 +786,10 @@
               <!-- Two-column grid: Hotspot info | Client WiFi -->
               <div class="wifi-grid">
 
-                <!-- Hotspot (always-on AP) — collapsed by default; rarely changed -->
-                <details class="wifi-card wifi-card-collapsible" style="order:2">
+                <!-- Hotspot (always-on AP) — collapsed by default; rarely changed.
+                     Hidden entirely under BLE onboarding, where the camera never
+                     raises a hotspot: see hotspotAvailable in /api/wifi/status. -->
+                <details class="wifi-card wifi-card-collapsible" id="hotspotCard" style="order:2;display:none">
                   <summary>
                     <span class="wifi-card-summary-title">📡 Device Hotspot <span class="ap-badge" id="apBadge">…</span></span>
                     <span class="wifi-card-summary-chevron">▶</span>
@@ -1169,32 +1164,6 @@
                         </button>
                       </div>
 
-                      <!-- No subscription — the account is valid but has no plan.
-                           Nothing about the camera can fix this, so the only
-                           useful thing here is a way to go and buy one. -->
-                      <div id="regNoSubscriptionArea" style="display:none;margin-top:10px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.4);border-radius:6px;padding:10px 12px">
-                        <div style="color:rgba(248,113,113,0.95);font-size:12px;font-weight:600;margin-bottom:6px">
-                          ⛔ This DigitalPool account has no subscription
-                        </div>
-                        <div style="color:rgba(255,255,255,0.62);font-size:11px;line-height:1.5;margin-bottom:8px">
-                          A subscription is required to use this camera. Any plan lets you stream to
-                          your own YouTube, Facebook or RTMP destination. The Advanced Streaming
-                          package adds streaming back to DigitalPool and your own scoreboard overlays.
-                        </div>
-                        <a href="https://digitalpool.com/pricing" target="_blank" rel="noopener"
-                           class="btn-wifi-action" id="regGetSubscriptionBtn"
-                           style="display:block;text-align:center;text-decoration:none;font-size:11px">
-                          🌐 Get a Subscription
-                        </a>
-                        <button class="btn-wifi-action" id="regSubRetryBtn" style="width:100%;margin-top:6px;font-size:11px">
-                          ✅ I&rsquo;ve Subscribed &mdash; Try Again
-                        </button>
-                        <small style="color:rgba(255,255,255,0.35);font-size:10px;display:block;margin-top:4px">
-                          Subscribe on another device if this tablet has no internet, then come back and
-                          press Try Again.
-                        </small>
-                      </div>
-
                       <!-- No venue — the account owns none yet -->
                       <div id="regNoVenueArea" style="display:none;margin-top:10px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);border-radius:6px;padding:8px 10px">
                         <div style="color:rgba(245,158,11,0.95);font-size:12px;font-weight:600;margin-bottom:6px">
@@ -1491,8 +1460,8 @@
           <div class="eth-modal-address" id="ethModalNewAddress">—</div>
           <p class="eth-modal-body">
             If you are connected via Ethernet you will lose access to this page.
-            Reconnect your browser to the new address shown above, or use the
-            WiFi hotspot at <strong>http://192.168.50.1:3000</strong>.
+            Reconnect your browser to the new address shown above<span id="ethFallbackHint">, or use the
+            WiFi hotspot at <strong>http://192.168.50.1:3000</strong></span>.
           </p>
           <div class="eth-modal-buttons">
             <button class="eth-modal-btn eth-modal-cancel" id="ethWarningCancel">Cancel</button>
@@ -1670,6 +1639,7 @@
 
     <script src="/socket.io/socket.io.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
-    <script src="app.js?v=21"></script>
+    <script src="app.js?v=22"></script>
+    <script src="restream.js?v=3"></script>
   </body>
 </html>

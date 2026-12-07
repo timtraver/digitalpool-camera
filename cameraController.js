@@ -1,8 +1,38 @@
-const { exec } = require("child_process");
+const { exec, execFile } = require("child_process");
 const { promisify } = require("util");
 const fs = require("fs");
 const path = require("path");
-const execAsync = promisify(exec);
+// Every v4l2-ctl call goes through this, and every one of them gets a timeout.
+//
+// They had none. A v4l2-ctl that wedges — and these cameras do go busy; the
+// boot log says "PTZ settle timed out after 12000ms ... camera may still be
+// busy" — left a promise that never settled. PTZ commands are serialised on
+// _ptzQueue, so ONE hung call blocked every pan, tilt and zoom after it, for
+// the life of the process. Over BLE that is a request that never gets a reply,
+// which is exactly the TIMEOUT the app reported.
+//
+// 8 s is enormous for a call measured at 2-7 ms. Anything that slow is stuck,
+// and failing is better than hanging: the queue drains and the next command
+// works.
+const _execRaw = promisify(exec);
+const execAsync = (cmd, opts = {}) =>
+  _execRaw(cmd, { timeout: 8000, killSignal: "SIGKILL", ...opts });
+
+// OBSBOT vendor controls (AI tracking, auto-sleep) are not V4L2 controls at
+// all — they sit behind a UVC extension unit that v4l2-ctl cannot reach — so a
+// small Python helper talks to it with UVCIOC_CTRL_QUERY. See obsbot-xu.py.
+const OBSBOT_HELPER = path.join(__dirname, "obsbot-xu.py");
+// Built from tools/obsbot/obsbot-ctl.cpp against the vendor SDK, when the SDK
+// is present (committed in vendor/obsbot-sdk; the tool itself is built on the
+// box — see tools/obsbot/build.sh).
+const OBSBOT_SDK_TOOL = path.join(__dirname, "vendor", "obsbot-sdk", "bin", "obsbot-ctl");
+const OBSBOT_SDK_LIB_DIR = path.join(__dirname, "vendor", "obsbot-sdk", "linux");
+const ObsbotGimbal = require("./obsbotGimbal");
+const _execFileRaw = promisify(execFile);
+// Every minute: AI tracking can be switched back on from the camera itself
+// (hand gestures on the Tiny 2 family), and a player at the table waving at
+// the camera is exactly that gesture.
+const OBSBOT_WATCH_MS = 60 * 1000;
 
 class CameraController {
   constructor(device = "/dev/video0", options = {}) {
@@ -27,6 +57,16 @@ class CameraController {
     // Contains the real hardware min/max/default for every control the
     // attached camera actually supports.  null until discovery runs.
     this.discoveredControls = null;
+
+    // What obsbot-xu.py last reported for this camera: null until it has run,
+    // then { obsbot: false } for any other camera, or the OBSBOT's model and
+    // status. See applyObsbotPolicy().
+    this.obsbot = null;
+    this._obsbotWatch = null;
+    // Fine pan/tilt through the OBSBOT SDK (see obsbotGimbal.js); null for any
+    // other camera, or until the SDK server has the camera.
+    this.gimbal = null;
+    this._obsbotBusy = false;
 
     // Camera control definitions based on v4l2-ctl
     // Control names match Orange Pi 5 (mainline kernel 6.11) with OBSBOT Tiny 2 Lite.
@@ -579,6 +619,10 @@ class CameraController {
       // setControl() and applyConfig() can scale values correctly.
       await this.discoverControls(this.device);
 
+      // An OBSBOT is put into our mode every time it is set up: AI tracking
+      // off (now and at power-on) and never auto-sleeping.
+      await this.applyObsbotPolicy("apply", "camera activated");
+
       // Give camera a moment to fully initialize
       await new Promise((resolve) => setTimeout(resolve, 1000));
       return true;
@@ -586,6 +630,189 @@ class CameraController {
       console.error("⚠️  Failed to activate camera:", error.message);
       return false;
     }
+  }
+
+  /**
+   * Put an OBSBOT camera into the mode we stream in.
+   *
+   * action "apply" is the full policy, for boot, a new camera in the slot and
+   * a camera coming back after a USB drop: wake it if asleep, AI tracking off
+   * now and as its power-on mode, auto-sleep never, and no sleeping while
+   * nothing is streaming. "enforce" is the cheap periodic check, which reads
+   * the status block and writes only what has drifted.
+   *
+   * Any other camera is identified once and left alone, as is an OBSBOT model
+   * whose vendor controls have not been verified. Never throws: a camera
+   * setting must not be able to stop the camera from coming up.
+   */
+  async applyObsbotPolicy(action = "apply", reason = "") {
+    if (this._obsbotBusy) return this.obsbot;
+    if (!this.device || !fs.existsSync(this.device)) return this.obsbot;
+    this._obsbotBusy = true;
+    const tag = `[Cam${this.controllerId}]`;
+    try {
+      const { stdout } = await _execFileRaw("python3", [OBSBOT_HELPER, action, this.device], {
+        timeout: 15000, killSignal: "SIGKILL",
+      });
+      const r = JSON.parse(stdout.trim().split("\n").pop());
+      const was = this.obsbot;
+      this.obsbot = { ...r, checkedAt: new Date().toISOString() };
+      if (!r.obsbot) {
+        this._stopGimbal();
+        if (!was || was.obsbot) console.log(`📷 ${tag} Not an OBSBOT (${r.usbId || "unknown USB id"}) — no vendor settings to apply`);
+        return this.obsbot;
+      }
+      // The vendor SDK, where installed, also turns the hand gestures off —
+      // the one setting obsbot-xu.py cannot reach. It is slow (~4 s to find
+      // the camera) and starts its own Bluetooth/mDNS threads, so it runs on
+      // a full apply only, never on the minute-by-minute check. Gestures only
+      // change from OBSBOT's own software or a reset, and a reset shows up
+      // here as a reconnect.
+      const sdk = action === "apply" ? await this._runObsbotSdk() : (was && was.sdk) || null;
+      if (sdk) this.obsbot.sdk = sdk;
+      const sdkManaged = !!(sdk && sdk.found && sdk.managed);
+      if (action === "apply") {
+        if (sdkManaged) this._startGimbal();     // not awaited: ~4 s, and nothing waits on it
+        else this._stopGimbal();
+      }
+
+      if (!r.supported && !sdkManaged) {
+        if (!was || was.usbId !== r.usbId) console.log(`📷 ${tag} ${r.model} (${r.usbId}) recognised — ${r.note || "vendor settings not verified for this model"}`);
+        return this.obsbot;
+      }
+      const changed = (r.changed || []).join(", ");
+      if (action === "apply" || changed || r.ok === false) {
+        const s = r.status || {};
+        const g = sdk && sdk.gestures;
+        const gestures = !sdk ? "gestures not managed (no OBSBOT SDK on this box)"
+          : !g ? "gestures unknown"
+          : (g.target || g.zoom || g.dynamicZoom) ? "⚠️ gestures still ON" : "gestures off";
+        const aiPart = r.supported
+          ? `AI tracking ${s.aiMode}, auto-sleep ${s.autoSleepSecs === 0 ? "never" : `${s.autoSleepSecs}s`}`
+          : "AI tracking off, auto-sleep never (via SDK)";
+        console.log(`🤖 ${tag} ${r.model}: ${aiPart}, ${gestures}` +
+          `${changed ? ` (fixed: ${changed})` : ""}${r.ok === false ? " — ⚠️ NOT in the wanted state" : ""}` +
+          `${sdk && sdk.failed && sdk.failed.length ? ` — SDK refused: ${sdk.failed.join(", ")}` : ""}${reason ? ` [${reason}]` : ""}`);
+      }
+      return this.obsbot;
+    } catch (e) {
+      let detail = e.message;
+      try { detail = JSON.parse(String(e.stdout || "").trim()).error || detail; } catch (_) { /* keep message */ }
+      console.warn(`⚠️  ${tag} OBSBOT ${action} failed: ${detail}`);
+      return this.obsbot;
+    } finally {
+      this._obsbotBusy = false;
+    }
+  }
+
+  /**
+   * Run the OBSBOT SDK tool (tools/obsbot/obsbot-ctl.cpp, built into the
+   * git-ignored vendor/obsbot-sdk/bin by tools/obsbot/build.sh). Returns its
+   * report, or null when the tool cannot be built on this box or the run
+   * failed — the caller carries on with what obsbot-xu.py did.
+   */
+  async _runObsbotSdk() {
+    if (CameraController._obsbotToolStale()) {
+      // The SDK arrives with the normal update, but the tool is built on the
+      // box: build it the first time, and again whenever an update brings a
+      // newer SDK or a change to obsbot-ctl.cpp. Once per process at most.
+      if (CameraController._obsbotBuildTried || !fs.existsSync(OBSBOT_SDK_LIB_DIR)) {
+        return fs.existsSync(OBSBOT_SDK_TOOL) ? this._execObsbotSdk() : null;
+      }
+      CameraController._obsbotBuildTried = true;
+      try {
+        const { stdout } = await _execFileRaw("bash", [path.join(__dirname, "tools", "obsbot", "build.sh")], {
+          timeout: 120000, killSignal: "SIGKILL",
+        });
+        console.log(`🔧 ${stdout.trim().split("\n").pop()}`);
+      } catch (e) {
+        console.warn(`⚠️  Could not build obsbot-ctl: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
+      }
+      if (!fs.existsSync(OBSBOT_SDK_TOOL)) return null;
+    }
+    return this._execObsbotSdk();
+  }
+
+  /** True when obsbot-ctl is missing or older than the SDK or its source. */
+  static _obsbotToolStale() {
+    const mtime = (p) => { try { return fs.statSync(p).mtimeMs; } catch { return 0; } };
+    const built = mtime(OBSBOT_SDK_TOOL);
+    if (!built) return true;
+    const arch = process.arch === "arm64" ? "arm64" : "x86_64";
+    return [
+      path.join(OBSBOT_SDK_LIB_DIR, `${arch}-release`, "libdev.so.1.0.0"),
+      path.join(__dirname, "tools", "obsbot", "obsbot-ctl.cpp"),
+    ].some((p) => mtime(p) > built);
+  }
+
+  async _execObsbotSdk() {
+    try {
+      const { stdout } = await _execFileRaw(OBSBOT_SDK_TOOL, ["apply", this.device], {
+        timeout: 25000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+      });
+      const line = stdout.split("\n").reverse().find((l) => l.startsWith("OBSBOT_JSON "));
+      return line ? JSON.parse(line.slice("OBSBOT_JSON ".length)) : null;
+    } catch (e) {
+      console.warn(`⚠️  [Cam${this.controllerId}] OBSBOT SDK apply failed: ${e.message.split("\n")[0]}`);
+      return null;
+    }
+  }
+
+  /** Start (or move to a new device) the SDK gimbal server for fine pan/tilt. */
+  async _startGimbal() {
+    if (!fs.existsSync(OBSBOT_SDK_TOOL)) return;
+    if (this.gimbal && this.gimbal.device !== this.device) this._stopGimbal();
+    if (!this.gimbal) this.gimbal = new ObsbotGimbal(OBSBOT_SDK_TOOL, this.device, `[Cam${this.controllerId}]`);
+    const g = this.gimbal;
+    if (!(await g.start()) || this.gimbal !== g) return;
+    // Take the position from the SDK: V4L2's read-back goes stale once the
+    // SDK moves the gimbal. Queued behind any pan/tilt in flight, and only
+    // once the gimbal has stopped — at boot it is usually still driving to
+    // the startup position, and a mid-move reading would make the next fine
+    // move jump back towards it.
+    const sync = this._ptzQueue.then(async () => {
+      let last = null;
+      for (let i = 0; i < 20; i++) {
+        const pos = await g.position();
+        if (last && Math.abs(pos.pan - last.pan) < 360 && Math.abs(pos.tilt - last.tilt) < 360) {
+          this.currentPan = pos.pan;
+          this.currentTilt = pos.tilt;
+          console.log(`📍 [Cam${this.controllerId}] Fine pan/tilt position: ${pos.pan} / ${pos.tilt}`);
+          return;
+        }
+        last = pos;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    });
+    this._ptzQueue = sync.catch(() => {});
+    await this._ptzQueue;
+    // Let a page that is already open switch its buttons to the fine step.
+    if (typeof this.onFinePtzReady === "function") this.onFinePtzReady();
+  }
+
+  _stopGimbal() {
+    if (this.gimbal) { this.gimbal.stop(); this.gimbal = null; }
+  }
+
+  /** Hardware units per fine pan/tilt step, or null when fine moves are unavailable. */
+  finePtzStep() {
+    return this.gimbal && this.gimbal.ready ? ObsbotGimbal.FINE_STEP : null;
+  }
+
+  /** The gimbal server if it is up; restarts it in the background if it died. */
+  _liveGimbal() {
+    if (this.gimbal && this.gimbal.ready) return this.gimbal;
+    if (this.gimbal && !this.gimbal.proc) this._startGimbal();
+    return null;
+  }
+
+  /** Re-check an OBSBOT every minute; a no-op for any other camera. */
+  startObsbotWatch() {
+    if (this._obsbotWatch) return;
+    this._obsbotWatch = setInterval(() => {
+      if (this.obsbot && this.obsbot.supported) this.applyObsbotPolicy("enforce");
+    }, OBSBOT_WATCH_MS);
+    if (typeof this._obsbotWatch.unref === "function") this._obsbotWatch.unref();
   }
 
   /**
@@ -871,9 +1098,44 @@ class CameraController {
         }
       }
 
+      // An OBSBOT with the SDK gimbal server up moves in ~0.1 degree steps
+      // instead of V4L2's whole degrees. This runs before translateValue(),
+      // which would snap the position back to the 1-degree hardware step.
+      if (controlName === "pan_absolute" || controlName === "tilt_absolute") {
+        const g = this._liveGimbal();
+        if (g) {
+          const v = Math.max(hwControl.min, Math.min(hwControl.max, Math.round(requested)));
+          const pan = controlName === "pan_absolute" ? v : this.currentPan;
+          const tilt = controlName === "tilt_absolute" ? v : this.currentTilt;
+          try {
+            await g.moveTo(pan, tilt);
+            this.currentPan = pan;
+            this.currentTilt = tilt;
+            if (saveToConfig) { this.config[controlName] = v; this.saveConfig(); }
+            return { success: true, control: controlName, value: v, hwValue: v, via: "obsbot-sdk" };
+          } catch (e) {
+            console.warn(`⚠️  [Cam${this.controllerId}] Fine ${controlName} move failed (${e.message}) — using v4l2-ctl`);
+          }
+        }
+      }
+
       // Translate the stored UI value (0-100 for percentage controls, raw for
       // PTZ controls) to the camera's actual hardware range.
       const hwValue = this.translateValue(controlName, requested, hwControl);
+
+      // An OBSBOT silently drops some zoom requests (see obsbot-xu.py
+      // zoom_to): the picture stays put while v4l2 reports the new value. Its
+      // own status block tells the truth, so set it through the helper, which
+      // re-sends until the zoom has really landed. Falls through to plain
+      // v4l2-ctl if the helper cannot run.
+      if (controlName === "zoom_absolute" && this.obsbot && this.obsbot.supported) {
+        const z = await this._obsbotZoom(hwValue);
+        if (z) {
+          if (saveToConfig) { this.config[controlName] = requested; this.saveConfig(); }
+          return { success: !!z.ok, control: controlName, value: requested, hwValue, attempts: z.attempts,
+                   ...(z.ok ? {} : { error: `camera did not reach zoom ${hwValue} (at ${z.final})` }) };
+        }
+      }
 
       const command = `sudo v4l2-ctl -d ${this.device} --set-ctrl=${controlName}=${hwValue}`;
       const note = hwValue !== value ? ` (scaled from ${value})` : '';
@@ -978,6 +1240,14 @@ class CameraController {
    */
   async syncPosition() {
     try {
+      const g = this._liveGimbal();
+      if (g) {
+        const pos = await g.position();
+        this.currentPan = pos.pan;
+        this.currentTilt = pos.tilt;
+        console.log(`📍 Synced pan/tilt from OBSBOT SDK: ${pos.pan} / ${pos.tilt}`);
+        return { success: true, pan: pos.pan, tilt: pos.tilt };
+      }
       const panResult = await this.getControl("pan_absolute");
       const tiltResult = await this.getControl("tilt_absolute");
 
@@ -1005,19 +1275,23 @@ class CameraController {
    *                         the motor supports.  The old degrees×3600 conversion is
    *                         gone; working in raw steps is camera-agnostic.
    */
-  async pan(steps) {
+  async pan(steps, unit = null) {
     // Enqueue — waits for any in-flight pan/tilt to finish before executing.
-    const result = await (this._ptzQueue = this._ptzQueue.then(() =>
-      this._panImmediate(steps),
-    ));
-    return result;
+    // The chain must survive a failure. Assigning the rejected promise back to
+    // _ptzQueue poisoned it: every later .then() inherited the rejection and
+    // its handler never ran, so one bad pan broke pan, tilt and zoom until the
+    // process restarted. The queue keeps a settled branch; the caller still
+    // gets the error.
+    const run = this._ptzQueue.then(() => this._panImmediate(steps, unit));
+    this._ptzQueue = run.catch(() => {});
+    return await run;
   }
 
-  async _panImmediate(steps) {
+  async _panImmediate(steps, unit = null) {
     const hwControls = this.discoveredControls || this.controls;
     const panCtrl = hwControls.pan_absolute || this.controls.pan_absolute;
     const hwStep = panCtrl.step || 3600; // hardware units per minimum step
-    const delta = steps * hwStep;
+    const delta = this._ptzDelta(steps, unit, hwStep);
     const newValue = this.currentPan + delta;
     const clampedValue = Math.max(panCtrl.min, Math.min(panCtrl.max, newValue));
     console.log(
@@ -1036,19 +1310,23 @@ class CameraController {
    * Tilt the camera by a number of minimum hardware steps.
    * @param {number} steps - Integer steps to move (positive = up, negative = down).
    */
-  async tilt(steps) {
+  async tilt(steps, unit = null) {
     // Enqueue — waits for any in-flight pan/tilt to finish before executing.
-    const result = await (this._ptzQueue = this._ptzQueue.then(() =>
-      this._tiltImmediate(steps),
-    ));
-    return result;
+    // The chain must survive a failure. Assigning the rejected promise back to
+    // _ptzQueue poisoned it: every later .then() inherited the rejection and
+    // its handler never ran, so one bad tilt broke pan, tilt and zoom until the
+    // process restarted. The queue keeps a settled branch; the caller still
+    // gets the error.
+    const run = this._ptzQueue.then(() => this._tiltImmediate(steps, unit));
+    this._ptzQueue = run.catch(() => {});
+    return await run;
   }
 
-  async _tiltImmediate(steps) {
+  async _tiltImmediate(steps, unit = null) {
     const hwControls = this.discoveredControls || this.controls;
     const tiltCtrl = hwControls.tilt_absolute || this.controls.tilt_absolute;
     const hwStep = tiltCtrl.step || 3600;
-    const delta = steps * hwStep;
+    const delta = this._ptzDelta(steps, unit, hwStep);
     const newValue = this.currentTilt + delta;
     const clampedValue = Math.max(tiltCtrl.min, Math.min(tiltCtrl.max, newValue));
     console.log(
@@ -1064,6 +1342,22 @@ class CameraController {
   }
 
   /**
+   * How far to move for `steps` steps of `unit` hardware units.
+   *
+   * No unit (the phone app, auto-home, anything older) means the camera's own
+   * hardware step, as before. The web UI sends the fine unit it was offered
+   * (finePtzStep()); if fine moves have since become unavailable the move is
+   * rounded to whole hardware steps, never to nothing.
+   */
+  _ptzDelta(steps, unit, hwStep) {
+    if (!unit || unit === hwStep) return steps * hwStep;
+    const raw = steps * unit;
+    if (this.finePtzStep()) return raw;
+    if (raw === 0) return 0;
+    return Math.sign(raw) * Math.max(hwStep, Math.round(Math.abs(raw) / hwStep) * hwStep);
+  }
+
+  /**
    * Zoom the camera.
    * @param {number} level - RAW hardware zoom value (within the camera's
    *   discovered zoom_absolute min/max). setControl() clamps and snaps it to the
@@ -1071,7 +1365,42 @@ class CameraController {
    *   the smallest zoom change the camera actually supports.
    */
   async zoom(level) {
-    return await this.setControl("zoom_absolute", level);
+    // The slider fires a request for every notch while it is dragged. Run one
+    // at a time and keep only the newest waiting value, so the camera ends at
+    // where the slider stopped instead of whichever of a dozen concurrent
+    // v4l2-ctl processes happened to finish last.
+    this._zoomWanted = level;
+    if (this._zoomRunning) return { success: true, control: "zoom_absolute", value: level, queued: true };
+    this._zoomRunning = true;
+    let result;
+    try {
+      while (this._zoomWanted !== undefined) {
+        const next = this._zoomWanted;
+        this._zoomWanted = undefined;
+        result = await this.setControl("zoom_absolute", next);
+      }
+    } finally {
+      this._zoomRunning = false;
+    }
+    return result;
+  }
+
+  /** Set an OBSBOT's zoom and confirm it landed; null if the helper failed. */
+  async _obsbotZoom(hwValue) {
+    try {
+      const { stdout } = await _execFileRaw("python3", [OBSBOT_HELPER, "zoom", this.device, String(hwValue)], {
+        timeout: 15000, killSignal: "SIGKILL",
+      });
+      const r = JSON.parse(stdout.trim().split("\n").pop());
+      if (r.error) throw new Error(r.error);
+      const tag = `[Cam${this.controllerId}]`;
+      if (!r.ok) console.warn(`⚠️  ${tag} OBSBOT zoom ${hwValue} never landed (camera at ${r.final}, seen ${JSON.stringify(r.seen)})`);
+      else if (r.attempts > 1) console.log(`🔍 ${tag} OBSBOT dropped zoom ${hwValue} — landed on try ${r.attempts}`);
+      return r;
+    } catch (e) {
+      console.warn(`⚠️  [Cam${this.controllerId}] OBSBOT zoom helper failed (${e.message.split("\n")[0]}) — using v4l2-ctl`);
+      return null;
+    }
   }
 
   /**
@@ -1209,6 +1538,10 @@ class CameraController {
    * Either field is null when the camera doesn't report it.
    */
   async _readPanTilt() {
+    const g = this._liveGimbal();
+    if (g) {
+      try { return await g.position(); } catch (_) { /* fall back to v4l2 */ }
+    }
     const pan  = await this.getControl("pan_absolute");
     const tilt = await this.getControl("tilt_absolute");
     return {
@@ -1277,7 +1610,16 @@ class CameraController {
    *   camera parked somewhere its firmware doesn't admit to; left off for the
    *   manual Home button, where an unexpected jog would only confuse.
    */
-  async resetPosition({ forceMotion = false } = {}) {
+  async resetPosition(opts = {}) {
+    // Through the same queue as pan and tilt. Run beside them, a press that
+    // lands mid-recall reads the position the recall is about to change and
+    // sends the camera back where it came from.
+    const run = this._ptzQueue.then(() => this._resetPositionImmediate(opts));
+    this._ptzQueue = run.catch(() => {});
+    return await run;
+  }
+
+  async _resetPositionImmediate({ forceMotion = false } = {}) {
     const startupPos = this.loadStartupPosition();
     if (startupPos) {
       console.log("🏠 Resetting to startup position:", startupPos);

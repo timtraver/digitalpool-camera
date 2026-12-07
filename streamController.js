@@ -7,6 +7,28 @@ const path = require("path");
 const tsTimestamps = require("./tsTimestamps");
 const audioFilter = require("./audioFilter");
 
+// ── Stream keys ──────────────────────────────────────────────────────────────
+/**
+ * A push destination with its stream key masked: the scheme, host and
+ * application stay (they are what a connection error is usually about), the
+ * last path segment does not.
+ *
+ * For YouTube, Facebook or a restreamer, that last segment IS the credential —
+ * anyone holding it can broadcast to the venue's channel. It has no place in a
+ * message that gets shown, copied into a support ticket or pasted into a chat.
+ */
+function redactStreamKey(destination) {
+  const dest = String(destination || "").trim();
+  if (!dest) return "(none set)";
+  const m = dest.match(/^(\w+:\/\/[^/]+)(\/.*)?$/);
+  if (!m) return dest;
+  const segments = (m[2] || "").split("/").filter(Boolean);
+  if (segments.length < 2) return dest;          // no key to hide
+  const key = segments[segments.length - 1];
+  const shown = key.length > 4 ? `${key.slice(0, 2)}${"•".repeat(6)}` : "••••••";
+  return `${m[1]}/${segments.slice(0, -1).join("/")}/${shown}`;
+}
+
 // ── MPEG-TS PTS extractor ────────────────────────────────────────────────────
 // Scans a raw MPEG-TS buffer and returns the first PTS value found in any PES
 // packet, converted from 90 kHz ticks to seconds. Returns null if no PTS is
@@ -104,6 +126,7 @@ class StreamController extends EventEmitter {
     // only clears autoStart ~2.5s after the close event has already fired.
     this._stopRequested = false;
     this._fpsInterval = null;
+    this.captureFramerate = null;   // set per start by _clampFramerateToCamera()
     this._bitrateInterval = null;
     // Separate config file per stream so each camera persists its own settings.
     this.configFile = path.join(__dirname, this.streamId === 2 ? "stream-config-2.json" : "stream-config.json");
@@ -911,7 +934,7 @@ class StreamController extends EventEmitter {
         }
 
         // If GStreamer failed (non-zero exit code), ensure camera is released
-        if (code !== 0 && code !== null) {
+        if (code !== 0 && code !== null && !this._stopRequested) {
           console.error(`❌ GStreamer failed with exit code ${code}`);
           console.error("💡 Common causes:");
           console.error("   - Missing plugin (e.g., srtsink for SRT)");
@@ -1265,6 +1288,18 @@ class StreamController extends EventEmitter {
             console.log(`ffmpeg exited with code ${code}`);
             this.ffmpegProcess = null;
 
+            // A stop we asked for is not a failure. ffmpeg exits 255 when it is
+            // signalled, which is exactly what stopStream() does to it, so
+            // every deliberate stop — from the app, the web UI or an
+            // auto-stop — was being reported as "ffmpeg exited with code 255"
+            // and pushed to the phone as a stream.state error AFTER the app
+            // had already cleared it locally. _stopRequested is set before the
+            // kill for precisely this reason and was simply not consulted here.
+            if (this._stopRequested) {
+              console.log(`🛑 [Cam${this.streamId}] ffmpeg exited (${code}) after a requested stop`);
+              return;
+            }
+
             if (code !== 0 && code !== null) {
               const isBusy = ffmpegStderrBuf.includes("Device or resource busy") ||
                              ffmpegStderrBuf.includes("resource busy");
@@ -1332,6 +1367,32 @@ class StreamController extends EventEmitter {
 
               // Build a human-readable reason from the buffered stderr.
               let reason = `ffmpeg exited with code ${code}`;
+
+              // ── A destination that refused us said WHY; pass it on ──────────
+              // ffmpeg's exit code for a failed output open is just a number,
+              // and the one thing that explains it — the streaming server's own
+              // words — is already in the stderr we buffer. It was being thrown
+              // away, so a venue that got the application name or the stream key
+              // wrong saw "ffmpeg exited with code 171" and nothing else, while
+              // the server had told us exactly what was wrong. Seen 2026-11-15
+              // pushing to a Wowza with no "restream" application:
+              //   [rtmp] Server error: Connection failed: Application folder
+              //          ([install-location]/applications/restream) is missing.
+              const isOutputErr = /Error opening output|Could not write header|Unknown connect error|Connection refused|Connection timed out|No route to host|Name or service not known/i.test(ffmpegStderrBuf);
+              if (isOutputErr && !isAudioErr) {
+                const said =
+                  (ffmpegStderrBuf.match(/Server error:\s*([^\n\r]+)/i) || [])[1]
+                  || (ffmpegStderrBuf.match(/Unknown connect error\s*\(([^)\n]*)\)/i) || [])[1]
+                  || (ffmpegStderrBuf.match(/\b(Connection refused|Connection timed out|No route to host|Name or service not known)\b/i) || [])[1];
+                const lines = [
+                  "❌ The streaming destination refused the connection.",
+                  said ? `The server said: ${said.trim()}` : null,
+                  `Destination: ${redactStreamKey(this.streamConfig.destination)}`,
+                  "Check the Server URL and Stream Key in Stream Settings → Output.",
+                ];
+                reason = lines.filter(Boolean).join("\n");
+              }
+
               if (isAudioErr) {
                 const devMatch = ffmpegStderrBuf.match(/cannot open audio device (\S+)/);
                 const badDev = devMatch ? devMatch[1] : (this.streamConfig.audioDevice || "plughw:2,0");
@@ -2072,6 +2133,9 @@ class StreamController extends EventEmitter {
       // Keyframe interval in seconds (arg 30) — the script converts it to a frame
       // count using arg 4 (framerate). Optional; the script defaults to 1s.
       (this.streamConfig.keyframeInterval || 1).toString(),   // arg 30
+      // Rate the camera captures at (arg 31). Differs from arg 4 when the camera
+      // cannot capture at the output rate — see _clampFramerateToCamera().
+      String(this._captureRate()),                              // arg 31
     ];
 
     return {
@@ -2164,19 +2228,28 @@ class StreamController extends EventEmitter {
   }
 
   /**
-   * Clamp streamConfig.framerate to a rate the camera advertises for the
-   * configured resolution in the active capture format (MJPEG/YUYV).
+   * Choose the rate the CAMERA captures at, for the configured output rate.
    *
-   * Queries `v4l2-ctl --list-formats-ext` and, if the requested framerate is not
-   * offered at the configured width×height, drops to the highest supported rate
-   * that does not exceed the request (falling back to the max available). This
-   * mirrors the UI's per-resolution framerate constraint so auto-start and
-   * stale configs can't trigger a v4l2 "not-negotiated (-4)" pipeline failure.
+   * The output rate (streamConfig.framerate) is what the stream and the
+   * recording carry, and it is never changed here: some countries require
+   * broadcasts and recordings at 25 fps, and a camera that only does 15/20/30
+   * must still be able to produce that. So when the camera does not advertise
+   * the requested rate at the configured width×height (in the active capture
+   * format), it captures at the closest rate ABOVE it and the pipeline's
+   * videorate drops frames down to the output rate (30 → 25 drops one frame in
+   * six). Only when the camera has nothing at or above the request does it
+   * capture at its fastest rate, and videorate repeats frames to fill.
    *
-   * Fails open: any parse/exec error leaves the configured framerate untouched.
+   * Without this, v4l2src would be asked for a rate the camera does not offer
+   * and fail the pipeline with "not-negotiated (-4)" — which is why this used
+   * to lower the output rate instead.
+   *
+   * Sets this.captureFramerate. Fails open: any parse/exec error captures at the
+   * output rate, as before.
    */
   async _clampFramerateToCamera() {
     const { width, height, framerate } = this.streamConfig;
+    this.captureFramerate = framerate;
     const wantFmt = (this.captureFormat || "mjpeg").toLowerCase() === "yuyv" ? "YUYV" : "MJPG";
     const targetSize = `${width}x${height}`;
     try {
@@ -2197,16 +2270,21 @@ class StreamController extends EventEmitter {
           if (!rates.includes(fps)) rates.push(fps);
         }
       }
-      if (rates.length === 0 || rates.includes(framerate)) return; // supported or unknown → leave as-is
+      if (rates.length === 0 || rates.includes(framerate)) return; // native or unknown → capture as configured
       rates.sort((a, b) => a - b);
-      // Prefer the highest supported rate ≤ requested; else the max available.
-      const atOrBelow = rates.filter((r) => r <= framerate);
-      const clamped = atOrBelow.length ? atOrBelow[atOrBelow.length - 1] : rates[rates.length - 1];
-      console.warn(`⚠️  [Cam${this.streamId}] ${framerate}fps not supported by camera at ${targetSize} (${wantFmt}); clamping to ${clamped}fps (supported: ${rates.join(", ")})`);
-      this.streamConfig.framerate = clamped;
+      const above = rates.filter((r) => r > framerate);
+      const capture = above.length ? above[0] : rates[rates.length - 1];
+      this.captureFramerate = capture;
+      console.log(`🎞️  [Cam${this.streamId}] Camera has no ${framerate}fps at ${targetSize} (${wantFmt}; offers ${rates.join(", ")}) — ` +
+                  `capturing at ${capture}fps and converting to ${framerate}fps`);
     } catch (e) {
-      console.warn(`⚠️  [Cam${this.streamId}] Framerate capability check failed (${e.message}) — using configured ${framerate}fps`);
+      console.warn(`⚠️  [Cam${this.streamId}] Framerate capability check failed (${e.message}) — capturing at ${framerate}fps`);
     }
+  }
+
+  /** The rate v4l2src asks the camera for; see _clampFramerateToCamera(). */
+  _captureRate() {
+    return this.captureFramerate || this.streamConfig.framerate;
   }
 
   _buildGStreamerPipeline() {
@@ -2349,7 +2427,7 @@ class StreamController extends EventEmitter {
         `device=${this.cameraDevice}`,
         "do-timestamp=true",
         "!",
-        `image/jpeg,width=${width},height=${height},framerate=${framerate}/1`,
+        `image/jpeg,width=${width},height=${height},framerate=${this._captureRate()}/1`,
         "!",
         ..._jpegParseElems,
         _jpegDec,
@@ -2936,7 +3014,9 @@ class StreamController extends EventEmitter {
         );
         // Example line: "  Frames per second: 30.000 (30/1)"
         const m = stdout.match(/Frames per second:\s+[\d.]+\s+\((\d+)\/(\d+)\)/);
-        if (m) {
+        // The camera's rate is only the stream's rate when nothing converts it.
+        // Capturing at 30 for a 25 fps output must still read 25.
+        if (m && this._captureRate() === configuredFps) {
           const fps = Math.round(parseInt(m[1], 10) / parseInt(m[2], 10));
           this.emit("fps", fps);
         }
@@ -2975,6 +3055,7 @@ class StreamController extends EventEmitter {
     this._stopBitrateMonitoring();
     const http = require("http");
     let prevBytes = null;
+    let prevInBytes = null;
     let prevTime  = null;
 
     const poll = () => {
@@ -2993,12 +3074,24 @@ class StreamController extends EventEmitter {
               const bytes = typeof data.bytesSent === "number" ? data.bytesSent : null;
               if (bytes === null) return;
               const now = Date.now();
+              // bytesReceived is what this camera is PUBLISHING — the encode
+              // rate — and does not move with the number of viewers. "bitrate"
+              // (egress) is right for the web UI's Total Out graph and reads as
+              // 0 on a healthy stream nobody is watching, which is the correct
+              // answer to a question the phone is not asking. Both are emitted
+              // so each caller can use the one it means.
+              const inBytes = typeof data.bytesReceived === "number" ? data.bytesReceived : null;
               if (prevBytes !== null && bytes >= prevBytes) {
                 const elapsed = (now - prevTime) / 1000;
                 const mbps = (bytes - prevBytes) * 8 / elapsed / 1_000_000;
                 this.emit("bitrate", parseFloat(mbps.toFixed(2)));
+                if (inBytes !== null && prevInBytes !== null && inBytes >= prevInBytes) {
+                  const inMbps = (inBytes - prevInBytes) * 8 / elapsed / 1_000_000;
+                  this.emit("bitrateIn", parseFloat(inMbps.toFixed(2)));
+                }
               }
               prevBytes = bytes;
+              prevInBytes = inBytes;
               prevTime  = now;
             } catch (_) {
               // JSON parse error — skip tick
@@ -3020,6 +3113,7 @@ class StreamController extends EventEmitter {
       this._bitrateInterval = null;
     }
     this.emit("bitrate", null);
+    this.emit("bitrateIn", null);
   }
 
   /** This stream's MediaMTX path name, without the leading slash ("live", "live2"). */
@@ -3278,3 +3372,4 @@ class StreamController extends EventEmitter {
 }
 
 module.exports = StreamController;
+module.exports.redactStreamKey = redactStreamKey;
