@@ -492,6 +492,11 @@ def main():
     # Keyframe (IDR) interval in seconds (arg 30) — converted to a frame count against
     # the framerate in arg 4.  Set from the "Keyframe Interval" stream setting.
     keyframe_secs = float(sys.argv[30]) if len(sys.argv) > 30 else 1.0
+    # Rate the camera captures at (arg 31).  Equals arg 4 unless the camera has no
+    # mode at the output rate — e.g. a 15/20/30 fps camera streaming at 25 fps
+    # captures at 30 and videorate drops one frame in six.  Only the v4l2src caps
+    # use it; everything downstream of videorate runs at the output rate.
+    capture_rate = int(sys.argv[31]) if len(sys.argv) > 31 and sys.argv[31] else framerate
     # JPEG decoder selected to match the encoder family:
     #   mppjpegdec  : Rockchip MPP hardware (mpp* encoders) — requires jpegparse upstream
     #   vajpegdec   : Intel VA-API hardware (vah264enc / vah265enc, Ubuntu 24.04 va plugin)
@@ -546,7 +551,8 @@ def main():
     # MPEG-TS data when running in hybrid SRT+audio mode (fdsink fd=1 → ffmpeg pipe).
     print(f"🎨 Starting stream with dynamic PNG overlay (Python GStreamer)...", file=sys.stderr)
     print(f"Camera: {camera_device}", file=sys.stderr)
-    print(f"Resolution: {width}x{height}@{framerate}fps", file=sys.stderr)
+    print(f"Resolution: {width}x{height}@{framerate}fps"
+          + (f" (camera captures at {capture_rate}fps)" if capture_rate != framerate else ""), file=sys.stderr)
     print(f"Protocol: {protocol}", file=sys.stderr)
     print(f"Destination: {destination}", file=sys.stderr)
     print(f"PNG Overlay: {png_path} (auto-reload on change)", file=sys.stderr)
@@ -1034,7 +1040,7 @@ def main():
         print(f"📹 Input source: USB v4l2src (YUYV) → {camera_device}", file=sys.stderr)
         source_str = (
             f'v4l2src name=vsrc device={camera_device} do-timestamp=true '
-            f'! video/x-raw,width={width},height={height},framerate={framerate}/1 '
+            f'! video/x-raw,width={width},height={height},framerate={capture_rate}/1 '
             f'! videoconvert ! video/x-raw,format=NV12 '
             f'! videorate ! video/x-raw,framerate={framerate}/1 '
         )
@@ -1054,7 +1060,7 @@ def main():
             # full decode + bandwidth cost for frames we never use.
             # Requesting framerate={framerate}/1 in the source caps cuts decode
             # work proportionally (e.g. 30fps → half the work vs 60fps).
-            f'! image/jpeg,width={width},height={height},framerate={framerate}/1 '
+            f'! image/jpeg,width={width},height={height},framerate={capture_rate}/1 '
             f'! {parse_str}{jpeg_decoder} '
             f'! videorate ! video/x-raw,framerate={framerate}/1 '
         )

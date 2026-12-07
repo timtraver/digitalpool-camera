@@ -126,6 +126,7 @@ class StreamController extends EventEmitter {
     // only clears autoStart ~2.5s after the close event has already fired.
     this._stopRequested = false;
     this._fpsInterval = null;
+    this.captureFramerate = null;   // set per start by _clampFramerateToCamera()
     this._bitrateInterval = null;
     // Separate config file per stream so each camera persists its own settings.
     this.configFile = path.join(__dirname, this.streamId === 2 ? "stream-config-2.json" : "stream-config.json");
@@ -2132,6 +2133,9 @@ class StreamController extends EventEmitter {
       // Keyframe interval in seconds (arg 30) — the script converts it to a frame
       // count using arg 4 (framerate). Optional; the script defaults to 1s.
       (this.streamConfig.keyframeInterval || 1).toString(),   // arg 30
+      // Rate the camera captures at (arg 31). Differs from arg 4 when the camera
+      // cannot capture at the output rate — see _clampFramerateToCamera().
+      String(this._captureRate()),                              // arg 31
     ];
 
     return {
@@ -2224,19 +2228,28 @@ class StreamController extends EventEmitter {
   }
 
   /**
-   * Clamp streamConfig.framerate to a rate the camera advertises for the
-   * configured resolution in the active capture format (MJPEG/YUYV).
+   * Choose the rate the CAMERA captures at, for the configured output rate.
    *
-   * Queries `v4l2-ctl --list-formats-ext` and, if the requested framerate is not
-   * offered at the configured width×height, drops to the highest supported rate
-   * that does not exceed the request (falling back to the max available). This
-   * mirrors the UI's per-resolution framerate constraint so auto-start and
-   * stale configs can't trigger a v4l2 "not-negotiated (-4)" pipeline failure.
+   * The output rate (streamConfig.framerate) is what the stream and the
+   * recording carry, and it is never changed here: some countries require
+   * broadcasts and recordings at 25 fps, and a camera that only does 15/20/30
+   * must still be able to produce that. So when the camera does not advertise
+   * the requested rate at the configured width×height (in the active capture
+   * format), it captures at the closest rate ABOVE it and the pipeline's
+   * videorate drops frames down to the output rate (30 → 25 drops one frame in
+   * six). Only when the camera has nothing at or above the request does it
+   * capture at its fastest rate, and videorate repeats frames to fill.
    *
-   * Fails open: any parse/exec error leaves the configured framerate untouched.
+   * Without this, v4l2src would be asked for a rate the camera does not offer
+   * and fail the pipeline with "not-negotiated (-4)" — which is why this used
+   * to lower the output rate instead.
+   *
+   * Sets this.captureFramerate. Fails open: any parse/exec error captures at the
+   * output rate, as before.
    */
   async _clampFramerateToCamera() {
     const { width, height, framerate } = this.streamConfig;
+    this.captureFramerate = framerate;
     const wantFmt = (this.captureFormat || "mjpeg").toLowerCase() === "yuyv" ? "YUYV" : "MJPG";
     const targetSize = `${width}x${height}`;
     try {
@@ -2257,16 +2270,21 @@ class StreamController extends EventEmitter {
           if (!rates.includes(fps)) rates.push(fps);
         }
       }
-      if (rates.length === 0 || rates.includes(framerate)) return; // supported or unknown → leave as-is
+      if (rates.length === 0 || rates.includes(framerate)) return; // native or unknown → capture as configured
       rates.sort((a, b) => a - b);
-      // Prefer the highest supported rate ≤ requested; else the max available.
-      const atOrBelow = rates.filter((r) => r <= framerate);
-      const clamped = atOrBelow.length ? atOrBelow[atOrBelow.length - 1] : rates[rates.length - 1];
-      console.warn(`⚠️  [Cam${this.streamId}] ${framerate}fps not supported by camera at ${targetSize} (${wantFmt}); clamping to ${clamped}fps (supported: ${rates.join(", ")})`);
-      this.streamConfig.framerate = clamped;
+      const above = rates.filter((r) => r > framerate);
+      const capture = above.length ? above[0] : rates[rates.length - 1];
+      this.captureFramerate = capture;
+      console.log(`🎞️  [Cam${this.streamId}] Camera has no ${framerate}fps at ${targetSize} (${wantFmt}; offers ${rates.join(", ")}) — ` +
+                  `capturing at ${capture}fps and converting to ${framerate}fps`);
     } catch (e) {
-      console.warn(`⚠️  [Cam${this.streamId}] Framerate capability check failed (${e.message}) — using configured ${framerate}fps`);
+      console.warn(`⚠️  [Cam${this.streamId}] Framerate capability check failed (${e.message}) — capturing at ${framerate}fps`);
     }
+  }
+
+  /** The rate v4l2src asks the camera for; see _clampFramerateToCamera(). */
+  _captureRate() {
+    return this.captureFramerate || this.streamConfig.framerate;
   }
 
   _buildGStreamerPipeline() {
@@ -2409,7 +2427,7 @@ class StreamController extends EventEmitter {
         `device=${this.cameraDevice}`,
         "do-timestamp=true",
         "!",
-        `image/jpeg,width=${width},height=${height},framerate=${framerate}/1`,
+        `image/jpeg,width=${width},height=${height},framerate=${this._captureRate()}/1`,
         "!",
         ..._jpegParseElems,
         _jpegDec,
@@ -2996,7 +3014,9 @@ class StreamController extends EventEmitter {
         );
         // Example line: "  Frames per second: 30.000 (30/1)"
         const m = stdout.match(/Frames per second:\s+[\d.]+\s+\((\d+)\/(\d+)\)/);
-        if (m) {
+        // The camera's rate is only the stream's rate when nothing converts it.
+        // Capturing at 30 for a 25 fps output must still read 25.
+        if (m && this._captureRate() === configuredFps) {
           const fps = Math.round(parseInt(m[1], 10) / parseInt(m[2], 10));
           this.emit("fps", fps);
         }
