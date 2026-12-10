@@ -398,11 +398,15 @@ class BleBridge {
           busy: new Set(),
         });
         this.log(`phone connected (${msg.conn})`);
+        this._pushAdvState().catch(() => {}); // IN_USE, straight away
         break;
 
       case "disconnect":
         this.connections.delete(msg.conn);
         this.log(`phone disconnected (${msg.conn})`);
+        // IN_USE (§5.2) changes now, not on the next ADV_REFRESH_MS tick: for
+        // up to 15 s other phones were told the box was busy when it wasn't.
+        this._pushAdvState().catch(() => {});
         break;
 
       case "notify": {

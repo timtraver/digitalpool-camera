@@ -99,6 +99,8 @@ BLE_NAME_PREFIX = "DP-DuoCast-"
 BASE_PATH = "/com/digitalpool/ble"
 AGENT_PATH = BASE_PATH + "/agent"
 
+# §5.2 advertisement state bit 5: a phone holds a session (bleBridge.js STATE.IN_USE).
+STATE_IN_USE = 1 << 5
 SOCKET_PATH = "/run/digitalpool-camera/ble.sock"
 
 # §8.1. The unit is always enabled; this file decides whether the box actually
@@ -1251,6 +1253,12 @@ class BleDaemon:
             # connections. Clearing it meant re-learning on every connect, at
             # the cost of a failed registration during each link setup.
             self._adv_reassert_failures = 0
+            # Nobody holds the box any more, so the advert that goes back on
+            # the air must not still say IN_USE (§5.2 bit 5). Node owns the
+            # bits and pushes the same answer straight after, but it learns of
+            # the disconnect from us, so without this the first advert carried
+            # the stale bit for the ~6 s until its push arrived.
+            self.state_bits &= ~STATE_IN_USE
             self.register_advertisement()
         GLib.timeout_add_seconds(2, self._prune_bonds_once)
 
