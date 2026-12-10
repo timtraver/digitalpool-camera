@@ -1253,13 +1253,23 @@ class BleDaemon:
             # connections. Clearing it meant re-learning on every connect, at
             # the cost of a failed registration during each link setup.
             self._adv_reassert_failures = 0
-            # Nobody holds the box any more, so the advert that goes back on
-            # the air must not still say IN_USE (§5.2 bit 5). Node owns the
-            # bits and pushes the same answer straight after, but it learns of
-            # the disconnect from us, so without this the first advert carried
-            # the stale bit for the ~6 s until its push arrived.
+            # Nobody holds the box any more, so the advert on the air must not
+            # still say IN_USE (§5.2 bit 5). Node owns the bits and pushes the
+            # same answer straight after, but it learns of the disconnect from
+            # us, so without this the stale bit stayed up for ~6 s.
+            #
+            # A controller that advertises while connected (b1b5's) is still
+            # advertising here, so register_advertisement() is a no-op and the
+            # payload has to be REPLACED. And since the bit is now cleared
+            # locally, Node's push of the same bits is no change and refreshes
+            # nothing either; the first version of this did exactly that and
+            # left 0x23 on the air until the next connect (2026-12-10).
+            had = self.state_bits
             self.state_bits &= ~STATE_IN_USE
-            self.register_advertisement()
+            if self.state_bits != had:
+                self.refresh_advertisement()
+            else:
+                self.register_advertisement()
         GLib.timeout_add_seconds(2, self._prune_bonds_once)
 
     def _disconnect_device(self, device):
