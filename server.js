@@ -1147,6 +1147,43 @@ async function stopOverlayProducer(camIdx, why) {
 }
 
 /** §6.15 `overlay.set`. */
+/**
+ * The stream is up but was built without an overlay element, so there is
+ * nothing for the renderer to draw into and the overlay can never appear on
+ * its own. A GStreamer pipeline cannot grow an element while it runs, so the
+ * only way through is to rebuild it, once; switching overlays after that is a
+ * hot-swap.
+ *
+ * streamController leaves the element out when nothing needs it at start, and
+ * above 1080p (where compositing means downscaling first, which is not
+ * something to impose on a 4K stream that may never use one). Shared by the
+ * web UI's overlay panel and BLE overlay.set, so ticking the box, or choosing an
+ * overlay in the app, never appears to do nothing at all.
+ */
+function rebuildStreamForOverlay(camIdx, reason) {
+  const sc = getSC(camIdx);
+  if (!sc || !sc.isStreaming || sc.pipelineHasOverlayElement) return false;
+  if (_overlayRebuildInFlight[camIdx]) {
+    console.log(`⏳ [Cam${camIdx}] Overlay rebuild already in progress — skipping`);
+    return false;
+  }
+  _overlayRebuildInFlight[camIdx] = true;
+  console.log(`🔁 [Cam${camIdx}] ${reason} on a stream built without an overlay — rebuilding the pipeline`);
+  (async () => {
+    try {
+      io.emit("streamStatus", { ...sc.getStatus(), status: "restarting", cameraIndex: camIdx });
+      await sc.stopStream();
+      const r = await sc.startStream({}, { skipEntitlementCheck: true });
+      console.log(`🔁 [Cam${camIdx}] Pipeline rebuilt with overlay: ${r && r.success ? "ok" : (r && r.error) || "failed"}`);
+    } catch (e) {
+      console.error(`⚠️  [Cam${camIdx}] Overlay rebuild failed:`, e.message);
+    } finally {
+      _overlayRebuildInFlight[camIdx] = false;
+    }
+  })();
+  return true;
+}
+
 async function bleOverlaySet(camIdx, args = {}) {
   const raw = args.id;
   const id = raw === null || raw === undefined || raw === NONE_OVERLAY_ID ? null : String(raw);
@@ -1217,8 +1254,14 @@ async function bleOverlaySet(camIdx, args = {}) {
   }
   syncOverlayStreamLive(camIdx);
 
-  // A running stream needs no rebuild — its pipeline hot-swaps the PNG by mtime
-  // and its tee to /preview follows. An idle one does, and it is NOT awaited:
+  // A running stream built WITH the overlay element hot-swaps the PNG by mtime
+  // and its tee to /preview follows. One built without it (no overlay was
+  // selected when it started, or it is above 1080p) can't show one until it is
+  // rebuilt — that was the 2026-12-09 bug on 85E4: overlay.set answered ok and
+  // nothing appeared. Not awaited, for the same reason as below.
+  if (url && sc.isStreaming) rebuildStreamForOverlay(camIdx, "Overlay set over BLE");
+
+  // An idle one does, and it is NOT awaited:
   // draining the start queue and respawning took 4.9 s when measured, which is
   // half the app's request timeout spent holding a BLE command slot on a link
   // that carries 1,700 bytes a second. The reply says the overlay was set,
@@ -7996,37 +8039,7 @@ io.on("connection", (socket) => {
             _overlaySettleCleanup[camIdx] = null;
           };
         } else if (sc.isStreaming && !sc.pipelineHasOverlayElement) {
-          // The stream is up but was built without an overlay element, so there
-          // is nothing for the renderer to draw into and the overlay can never
-          // appear on its own. A GStreamer pipeline cannot grow an element while
-          // it runs, so the only way through is to rebuild it.
-          //
-          // This only happens above 1080p: at or below it streamController always
-          // includes the element (it is free there) and switching an overlay on
-          // is seamless. Higher than that the pipeline has to downscale before
-          // compositing for the overlay to line up with the frame, which is not
-          // something to impose on a 4K stream that may never use one.
-          //
-          // Doing it here rather than leaving it to the operator is the point:
-          // ticking the box used to appear to do nothing at all.
-          if (_overlayRebuildInFlight[camIdx]) {
-            console.log(`⏳ [Cam${camIdx}] Overlay rebuild already in progress — skipping`);
-          } else {
-            _overlayRebuildInFlight[camIdx] = true;
-            console.log(`🔁 [Cam${camIdx}] Overlay enabled on a stream built without one — rebuilding the pipeline`);
-            (async () => {
-              try {
-                io.emit("streamStatus", { ...sc.getStatus(), status: "restarting", cameraIndex: camIdx });
-                await sc.stopStream();
-                const r = await sc.startStream({}, { skipEntitlementCheck: true });
-                console.log(`🔁 [Cam${camIdx}] Pipeline rebuilt with overlay: ${r && r.success ? "ok" : (r && r.error) || "failed"}`);
-              } catch (e) {
-                console.error(`⚠️  [Cam${camIdx}] Overlay rebuild failed:`, e.message);
-              } finally {
-                _overlayRebuildInFlight[camIdx] = false;
-              }
-            })();
-          }
+          rebuildStreamForOverlay(camIdx, "Overlay enabled from the web UI");
         }
       }
     } else if (camPuppeteer && !effOverlay.branded) {
