@@ -1567,9 +1567,16 @@ asks for. `bleBridge.cmdAuthGrant()` then decides:
 
 - **Unregistered box → `claim`:** any signed-in user. The link that then registers the box
   keeps it (`registeredHere`); any other `claim` link stops counting once the box is registered.
-- **Registered box → `manage`:** the grant's `email` matches the `ownerEmail` the box saved at
-  registration (case-insensitive), or the grant says `admin`. Anyone else gets `NOT_AUTHORIZED`,
-  which the app already shows as "You don't have permission to change this box."
+- **Registered box → `manage`:** any of
+  - the grant's `email` matches the `ownerEmail` the box saved at registration (case-insensitive);
+  - the grant says `admin` (a DigitalPool admin);
+  - the grant names a `venueRole` (`owner`, or `manager`: an active venue manager who is not a
+    tournament director) **for the `venueId` this box has saved**. The backend finds the box's
+    venue from `venue_devices` by the MAC the app read from the box. Those are the same people
+    the app lists the box for, so anyone the app lets open a box can change it (added 2026-12-09).
+
+  Anyone else gets `NOT_AUTHORIZED`, which the app already shows as "You don't have permission
+  to change this box."
 
 The signing key is the `DEVICE_GRANT_KEY` secret (kid `2026-12`), and its public half is
 `ble/grant-keys.json`. `BLE_DEV_NO_AUTH=1` still bypasses all of this on bench boxes.

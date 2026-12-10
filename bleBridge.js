@@ -584,24 +584,34 @@ class BleBridge {
       state.nonce = null; // one grant per nonce, whatever happened
     }
 
-    const who = { email: String(claims.email || "").toLowerCase(), admin: claims.admin === true };
+    const who = {
+      email: String(claims.email || "").toLowerCase(),
+      admin: claims.admin === true,
+      venueRole: claims.venueRole === "owner" || claims.venueRole === "manager" ? claims.venueRole : null,
+    };
     let scope;
     if (!this.isRegistered()) {
       scope = "claim";
     } else {
-      const owner = String((this.loadRemoteConfig() || {}).ownerEmail || "").trim().toLowerCase();
-      if (who.admin || (owner && who.email === owner)) {
+      const cfg = this.loadRemoteConfig() || {};
+      const owner = String(cfg.ownerEmail || "").trim().toLowerCase();
+      // DigitalPool found this person owns or manages the venue it has this
+      // box at. Only good for the venue the box itself says it is at, so a
+      // stale backend row for a box that has since moved lets nobody in.
+      const runsThisVenue = Boolean(who.venueRole && cfg.venueId && String(claims.venueId) === String(cfg.venueId));
+      if (who.admin || (owner && who.email === owner) || runsThisVenue) {
         scope = "manage";
+        if (!who.admin && !(owner && who.email === owner)) who.via = `venue ${who.venueRole}`;
       } else {
         state.grantFailures += 1;
-        this.log(`grant for ${who.email} refused: not this camera's owner${owner ? "" : " (no owner saved)"}`);
+        this.log(`grant for ${who.email} refused: not this camera's owner or its venue's${owner ? "" : " (no owner saved)"}`);
         throw new BleError("NOT_AUTHORIZED", "Only this camera's owner can change it.");
       }
     }
 
     state.scope = scope;
     state.who = who;
-    this.log(`${who.email}${who.admin ? " (DigitalPool admin)" : ""} signed in on ${conn} as ${scope}`);
+    this.log(`${who.email}${who.admin ? " (DigitalPool admin)" : who.via ? ` (${who.via})` : ""} signed in on ${conn} as ${scope}`);
     return { scope, email: who.email, admin: who.admin };
   }
 
