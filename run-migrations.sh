@@ -78,4 +78,22 @@ if [ "$pending" -eq 0 ]; then
 else
   log "Done: applied $applied of $pending pending migration(s)."
 fi
+
+# The BLE daemon runs ble/dp-ble.py straight from the repo, but nothing else
+# restarts it: /api/update restarts only the app, and dp cannot restart a
+# system unit. So a change to it only took effect at the next reboot. This
+# runner is root and runs on every update, so restart the daemon here when its
+# code is newer than the running process. `git reset --hard` only touches the
+# mtime of files that changed, so an update that leaves it alone restarts
+# nothing — a restart drops any phone that is connected.
+BLE_PY="$REPO_DIR/ble/dp-ble.py"
+if [ -f "$BLE_PY" ] && systemctl is-active --quiet digitalpool-ble.service; then
+  started="$(systemctl show -p ActiveEnterTimestamp --value digitalpool-ble.service)"
+  started_s="$(date -d "$started" +%s 2>/dev/null || echo 0)"
+  changed_s="$(stat -c %Y "$BLE_PY" 2>/dev/null || echo 0)"
+  if [ "$changed_s" -gt "$started_s" ]; then
+    log "ble/dp-ble.py changed since the BLE daemon started — restarting it"
+    systemctl restart digitalpool-ble.service || log "BLE daemon restart failed"
+  fi
+fi
 exit 0
