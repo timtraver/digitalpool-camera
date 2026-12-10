@@ -17,6 +17,8 @@
  * (§6.5).
  */
 
+const crypto = require("crypto");
+const { execFileSync } = require("child_process");
 const fs = require("fs");
 const fsp = require("fs/promises");
 const net = require("net");
@@ -37,6 +39,20 @@ const BLE_NAME_PREFIX = "DP-DuoCast-";
 
 /** §7.3 — the scopes that may change this camera's network. */
 const GRANTED = ["claim", "manage"];
+
+/**
+ * §7.2 — public keys that device grants are signed with, `{ kid: pem }`. The
+ * private half is DEVICE_GRANT_KEY in DigitalPool's functions (issueDeviceGrant).
+ * Several kids can be listed at once, so a new key ships here before the
+ * backend switches to it.
+ */
+const GRANT_KEYS_FILE = path.join(__dirname, "ble", "grant-keys.json");
+
+/** A failed auth.grant this many times on one link ends the link (§7.2). */
+const GRANT_MAX_FAILURES = 5;
+
+/** Slack on a grant's expiry, for a box clock a little off from DigitalPool's. */
+const GRANT_CLOCK_SLACK_S = 5 * 60;
 
 // A handler slower than this is logged with its duration. The app's request
 // timeout is 10 s; anything approaching a second is worth seeing, because the
@@ -182,6 +198,14 @@ class BleBridge {
       "register.remove": { scopes: null, handler: (a) => this.cmdRegisterRemove(a) },
       "session.end":     { scopes: null, handler: (a, c) => this.cmdSessionEnd(c) },
 
+      // §7.2. Who is on the other end of this link. The app asks for a nonce,
+      // gets DigitalPool to sign who is signed in (issueDeviceGrant), and hands
+      // that grant back. The box then decides: anyone signed in may set up an
+      // unregistered box; a registered one only lets in its owner (the
+      // ownerEmail it saved at registration) or a DigitalPool admin.
+      "auth.challenge": { scopes: null, handler: (a, c) => this.cmdAuthChallenge(c) },
+      "auth.grant":     { scopes: null, handler: (a, c) => this.cmdAuthGrant(a, c) },
+
       // §6.12. Reading what the cameras are doing needs no grant, like `info`
       // and `net.status`. Starting or stopping a broadcast does — it is the
       // same bar as wifi.*, because starting a stream from the car park is not
@@ -212,12 +236,11 @@ class BleBridge {
     };
 
     /**
-     * §7.3 says the commands that change the network need a signed grant, and
-     * grants are M3. Until then there is nothing to check, so this flag is the
-     * only thing standing between a stranger in the car park and this camera's
-     * network settings. It must never be set on a shipped box — the same rule
-     * as BLE_ACCEPT_DEV_GRANTS in §11.3 — and dp-create-image.sh should refuse
-     * to capture a device that has it.
+     * Bench bypass: with BLE_DEV_NO_AUTH=1 every GRANTED command runs without a
+     * grant, so anyone in radio range can change this camera's network and
+     * start its streams. Grants (auth.challenge / auth.grant, §7.2) are what a
+     * shipped box relies on; this must never be set on one, and
+     * dp-create-image.sh should refuse to capture a device that has it.
      */
     this.allowUnauthenticated = process.env.BLE_DEV_NO_AUTH === "1";
     if (this.allowUnauthenticated) {
@@ -370,6 +393,8 @@ class BleBridge {
           unsubscribedAt: 0,
           scope: null,
           nonce: null,
+          who: null,          // { email, admin } once auth.grant has accepted a grant
+          grantFailures: 0,
           busy: new Set(),
         });
         this.log(`phone connected (${msg.conn})`);
@@ -510,14 +535,137 @@ class BleBridge {
   /**
    * Does this connection hold a scope the command accepts?
    *
-   * Grants arrive in M3. Until they do, `allowUnauthenticated` is what decides,
-   * and it defaults to refusing — a camera that let any passer-by retarget its
-   * WiFi is worse than one that cannot be set up yet.
+   * A scope comes from auth.grant. `claim` is only good while the box is
+   * unregistered, or on the link that registered it: once a box has an owner,
+   * a link that got in as "anyone signed in" must not keep changing it. A
+   * `manage` link is its owner or an admin. BLE_DEV_NO_AUTH=1 still lets
+   * everything through, for bench boxes.
    */
   _scopeSatisfied(entry, state) {
     if (!entry.scopes) return true;
-    if (state && state.scope && entry.scopes.includes(state.scope)) return true;
-    return this.allowUnauthenticated;
+    if (this.allowUnauthenticated) return true;
+    if (!state || !state.scope || !entry.scopes.includes(state.scope)) return false;
+    if (state.scope === "claim" && this.isRegistered() && !state.registeredHere) return false;
+    return true;
+  }
+
+  /** §7.2 — a one-time nonce for this link's grant. */
+  async cmdAuthChallenge(conn) {
+    const state = this.connections.get(conn);
+    if (!state) throw new BleError("INTERNAL", "This connection is gone");
+    state.nonce = crypto.randomBytes(18).toString("base64url");
+    return { nonce: state.nonce };
+  }
+
+  /**
+   * §7.2 — accept a grant from DigitalPool and decide what this link may do.
+   *
+   * DigitalPool vouches only for who is signed in (email, and whether they are a
+   * DigitalPool admin). Whether that person may change THIS box is decided
+   * here, against the owner the box saved when it was registered, so the
+   * backend never needs to know which box is whose.
+   */
+  async cmdAuthGrant(args, conn) {
+    const state = this.connections.get(conn);
+    if (!state) throw new BleError("INTERNAL", "This connection is gone");
+    if (state.grantFailures >= GRANT_MAX_FAILURES) {
+      setTimeout(() => this.kick(conn), SESSION_END_DROP_MS);
+      throw new BleError("RATE_LIMITED", "Too many sign-in attempts. Reconnect and try again.");
+    }
+
+    let claims;
+    try {
+      claims = this._verifyGrant(args && args.grant, state.nonce);
+    } catch (error) {
+      state.grantFailures += 1;
+      this.log(`grant refused: ${error.message}`);
+      throw new BleError("AUTH_FAILED", "The camera did not accept your sign-in. Try again.");
+    } finally {
+      state.nonce = null; // one grant per nonce, whatever happened
+    }
+
+    const who = { email: String(claims.email || "").toLowerCase(), admin: claims.admin === true };
+    let scope;
+    if (!this.isRegistered()) {
+      scope = "claim";
+    } else {
+      const owner = String((this.loadRemoteConfig() || {}).ownerEmail || "").trim().toLowerCase();
+      if (who.admin || (owner && who.email === owner)) {
+        scope = "manage";
+      } else {
+        state.grantFailures += 1;
+        this.log(`grant for ${who.email} refused: not this camera's owner${owner ? "" : " (no owner saved)"}`);
+        throw new BleError("NOT_AUTHORIZED", "Only this camera's owner can change it.");
+      }
+    }
+
+    state.scope = scope;
+    state.who = who;
+    this.log(`${who.email}${who.admin ? " (DigitalPool admin)" : ""} signed in on ${conn} as ${scope}`);
+    return { scope, email: who.email, admin: who.admin };
+  }
+
+  /**
+   * Checks a grant (a compact JWS, EdDSA) and returns its payload, or throws
+   * saying why not. All of §7.2: a known key, this box's MAC, this link's
+   * nonce, and not expired when the clock can be trusted.
+   */
+  _verifyGrant(grant, nonce) {
+    if (typeof grant !== "string" || grant.length > 4096) throw new Error("no grant");
+    if (!nonce) throw new Error("no auth.challenge on this link first");
+    const parts = grant.split(".");
+    if (parts.length !== 3) throw new Error("not a JWS");
+    const [h, p, sig] = parts;
+
+    let header, payload;
+    try {
+      header = JSON.parse(Buffer.from(h, "base64url").toString("utf8"));
+      payload = JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
+    } catch {
+      throw new Error("unreadable grant");
+    }
+    if (header.alg !== "EdDSA" || header.typ !== "dp-device-grant") throw new Error("wrong grant type");
+
+    const pem = this._grantKeys()[header.kid];
+    if (!pem) throw new Error(`unknown key ${header.kid}`);
+    const valid = crypto.verify(null, Buffer.from(`${h}.${p}`), crypto.createPublicKey(pem), Buffer.from(sig, "base64url"));
+    if (!valid) throw new Error("bad signature");
+
+    if (payload.v !== 1) throw new Error(`grant version ${payload.v}`);
+    if (String(payload.mac || "").toLowerCase() !== String(this.getPrimaryMac() || "").toLowerCase()) {
+      throw new Error("grant is for another camera");
+    }
+    if (payload.nonce !== nonce) throw new Error("stale nonce");
+    // The nonce already makes it fresh. Expiry only adds anything on a clock
+    // that is right, and an RK3588 with no RTC battery boots in 1970.
+    if (this._clockTrusted() && Number(payload.exp) + GRANT_CLOCK_SLACK_S < Date.now() / 1000) {
+      throw new Error("grant expired");
+    }
+    return payload;
+  }
+
+  _grantKeys() {
+    if (!this._grantKeyCache) {
+      try {
+        this._grantKeyCache = JSON.parse(fs.readFileSync(GRANT_KEYS_FILE, "utf8"));
+      } catch (error) {
+        this.log(`no grant keys (${error.message}) — every grant will be refused`);
+        this._grantKeyCache = {};
+      }
+    }
+    return this._grantKeyCache;
+  }
+
+  /** Is the system clock NTP-synced? Asked once a minute at most. */
+  _clockTrusted() {
+    const now = Date.now();
+    if (this._clockCheck && now - this._clockCheck.at < 60 * 1000) return this._clockCheck.ok;
+    let ok = false;
+    try {
+      ok = execFileSync("timedatectl", ["show", "-p", "NTPSynchronized", "--value"], { encoding: "utf8", timeout: 2000 }).trim() === "yes";
+    } catch { /* no timedatectl: treat the clock as untrusted */ }
+    this._clockCheck = { at: now, ok };
+    return ok;
   }
 
   /**
@@ -1227,7 +1375,11 @@ class BleBridge {
     this.registerWith({ idToken }, { ...options, onProgress: (stage) => emit(stage) })
       .then((result) => {
         switch (result.state) {
-          case "registered":
+          case "registered": {
+            // The link that registered the box keeps its `claim` (§7.2): the
+            // person who just became the owner goes on to set it up.
+            const linkState = this.connections.get(conn);
+            if (linkState) linkState.registeredHere = true;
             this.lastRegister = {
               stage: "registered", done: true, success: true,
               venue: result.venue, table: result.table || null, at: Date.now(),
@@ -1238,6 +1390,7 @@ class BleBridge {
             this.log(`registered to venue ${result.venue.name || result.venue.id}`
                    + `${result.table?.label ? `, ${result.table.label}` : ""}`);
             break;
+          }
           case "chooseVenue":
             this.lastRegister = {
               stage: "chooseVenue", done: true, success: false,

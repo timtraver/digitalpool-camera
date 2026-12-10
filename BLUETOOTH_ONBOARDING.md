@@ -1559,13 +1559,20 @@ Node (`crypto.verify` with an Ed25519 key, built in, no dependency). Five failed
 | `web.link` | ❌ | ✅ **only right after this connection registered the box** | ✅ |
 | `device.reboot` | ❌ | ❌ | ✅ |
 
-**Who the backend gives which scope to** (backend rules, §11.1):
+**Who gets which scope: decided on the box, not the backend (built 2026-12-09).** The
+backend has no record of which MAC is whose, so `issueDeviceGrant` (digitalpool-antd
+`functions/lib/deviceGrant.js`) only vouches for who is signed in. It signs `email`, and
+`admin: true` when the account's `users.role` is `admin`, and it ignores the `scope` the app
+asks for. `bleBridge.cmdAuthGrant()` then decides:
 
-- **`claim`:** any signed-in user, for a MAC that is **not** currently registered. The
-  backend can see that from its device records. The subscription check still happens at
-  registration, as it does today.
-- **`manage`:** only users allowed to manage the device registered under that MAC: the
-  registering account, plus admins of its venue if the backend models venue staff.
+- **Unregistered box → `claim`:** any signed-in user. The link that then registers the box
+  keeps it (`registeredHere`); any other `claim` link stops counting once the box is registered.
+- **Registered box → `manage`:** the grant's `email` matches the `ownerEmail` the box saved at
+  registration (case-insensitive), or the grant says `admin`. Anyone else gets `NOT_AUTHORIZED`,
+  which the app already shows as "You don't have permission to change this box."
+
+The signing key is the `DEVICE_GRANT_KEY` secret (kid `2026-12`), and its public half is
+`ble/grant-keys.json`. `BLE_DEV_NO_AUTH=1` still bypasses all of this on bench boxes.
 
 So a stranger with the app can see that a box exists and read its network status, but
 can't change it.
