@@ -1,6 +1,6 @@
 {
   "name": "digitalpool-camera",
-  "version": "1.0.1",
+  "version": "1.0.0",
   "description": "Camera web service for controlling USB camera on Jetson Nano",
   "main": "server.js",
   "scripts": {
