@@ -162,6 +162,10 @@ class BleBridge {
     this.overlaySet = deps.overlaySet || null;
     // §6.16
     this.streamDestinationSet = deps.streamDestinationSet || null;
+    // §6.18 — installing the latest version after registering (softwareUpdate.js)
+    this.updateStatus = deps.updateStatus || (() => null);
+    this.updateStart = deps.updateStart || null;
+    this.onPhonesChanged = deps.onPhonesChanged || (() => {});
     this.log = deps.log || ((...a) => console.log("[ble]", ...a));
 
     this.server = null;
@@ -233,6 +237,13 @@ class BleBridge {
 
       // §6.16. Changing where a camera streams is as privileged as starting it.
       "stream.destination.set": { scopes: GRANTED, handler: (a) => this.cmdStreamDestinationSet(a) },
+
+      // §6.18. After registering, `info.update` says whether a newer version is
+      // waiting. The app tells the person the box is restarting to update, then
+      // sends this; the box replies, installs and restarts, and the app
+      // reconnects. GRANTED: the link that just registered the box holds
+      // `claim` (registeredHere), and its owner holds `manage` later.
+      "update.start": { scopes: GRANTED, handler: () => this.cmdUpdateStart() },
     };
 
     /**
@@ -399,6 +410,7 @@ class BleBridge {
         });
         this.log(`phone connected (${msg.conn})`);
         this._pushAdvState().catch(() => {}); // IN_USE, straight away
+        this.onPhonesChanged();
         break;
 
       case "disconnect":
@@ -407,6 +419,7 @@ class BleBridge {
         // IN_USE (§5.2) changes now, not on the next ADV_REFRESH_MS tick: for
         // up to 15 s other phones were told the box was busy when it wasn't.
         this._pushAdvState().catch(() => {});
+        this.onPhonesChanged();
         break;
 
       case "notify": {
@@ -813,6 +826,9 @@ class BleBridge {
       shortId: mac ? mac.replace(/:/g, "").slice(-4) : "",
       model: this._boardModel(),
       version: this._appVersion(),
+      // §6.18 — the running code's git hash, comparable with update.from/to.
+      // `version` is package.json's and does not change between updates.
+      commit: this._commit(),
       registered,
       venue: registered && cfg.venueName
         ? { id: cfg.venueId || "", name: cfg.venueName }
@@ -823,7 +839,31 @@ class BleBridge {
       advertisesWhileConnected: this.advertisesWhileConnected,
       recoveryWindow: this._inRecoveryWindow(),
       registering: this.registering,
+      // §6.18 — null unless an update is pending after registration:
+      // { pending, checked, available, installing, from, to }. `checked`
+      // false means the box is still finding out; ask again in a few seconds.
+      update: this.updateStatus(),
     };
+  }
+
+  /**
+   * §6.18 — install the latest version now and restart. Answers before the
+   * restart: { installing: true, from, to }, or UP_TO_DATE when there is
+   * nothing newer (the pending flag is then cleared). The link drops when the
+   * app restarts, usually 20-40 s after this reply, and the box is back
+   * within about a minute; longer when the update brings migrations.
+   */
+  async cmdUpdateStart() {
+    if (!this.updateStart) throw new BleError("UNKNOWN_COMMAND", "This camera cannot update itself");
+    try {
+      const { from, to } = await this.updateStart();
+      this.log(`update requested over Bluetooth: ${from} → ${to}`);
+      return { installing: true, from, to };
+    } catch (err) {
+      if (err.code === "UP_TO_DATE") throw new BleError("UP_TO_DATE", err.message);
+      // A failed fetch: the box has no way to GitHub right now
+      throw new BleError("UPDATE_FAILED", "The camera could not download the update. It will try again by itself.");
+    }
   }
 
   /**
@@ -1506,6 +1546,24 @@ class BleBridge {
     } catch {
       return "";
     }
+  }
+
+  /**
+   * The short git hash of the code running now (§6.18): what `update.from`
+   * and `update.to` are, so the app can tell a box that has restarted into
+   * an update from one that has not. Read once — an update restarts the
+   * process, so it cannot change underneath a running one.
+   */
+  _commit() {
+    if (this._commitCache === undefined) {
+      try {
+        this._commitCache = execFileSync("git", ["rev-parse", "--short", "HEAD"],
+          { cwd: __dirname, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+      } catch {
+        this._commitCache = "";
+      }
+    }
+    return this._commitCache;
   }
 }
 

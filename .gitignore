@@ -156,3 +156,6 @@ __pycache__/
 
 # obsbot-ctl is built on each box from the committed OBSBOT SDK (tools/obsbot/build.sh).
 vendor/obsbot-sdk/bin/
+
+# Software update pending after registration (softwareUpdate.js) — runtime state
+.software-update.json

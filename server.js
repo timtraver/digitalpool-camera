@@ -27,6 +27,7 @@ const { StreamAudience } = require("./streamAudience");
 const { AlertMailer } = require("./alertMailer");
 const { callDigitalPoolFunction } = require("./digitalpoolApi");
 const subscriptionManager = require("./subscriptionManager");
+const { SoftwareUpdater, install: installSoftware } = require("./softwareUpdate");
 
 // Local match recording, armed by a remote RTSP reader (i.e. Wowza pulling).
 // Paths match streamController.js:67 — camera 1 publishes to `live`, camera 2
@@ -401,6 +402,20 @@ wifiManager.startMonitor()
     : console.warn("⚠️  WiFi Manager: no wireless interface found — hotspot API limited"))
   .catch(err => console.error("❌ WiFi Manager monitor error:", err.message));
 
+// Installing the latest version once a box has been registered
+// (softwareUpdate.js): straight away when the app asks over Bluetooth
+// (`update.start`, having told the person), otherwise once no phone has been
+// connected for a minute and no camera is recording a match.
+const softwareUpdater = new SoftwareUpdater({
+  phonesConnected: () => (bleBridge ? bleBridge.connections.size : 0),
+  busy: () => recordingManager.isCameraRecording(1) || recordingManager.isCameraRecording(2),
+  restart: () => {
+    console.log("🔄 Restarting into the updated software");
+    _startShutdown();
+  },
+});
+softwareUpdater.start();
+
 // BLE onboarding bridge — the Node half of the phone-sets-the-network flow.
 // ble/dp-ble.py owns the radio and connects to the socket this opens; see
 // BLUETOOTH_ONBOARDING.md §4.3.  Starting the listener costs nothing on a box
@@ -429,6 +444,9 @@ if ((process.env.ONBOARDING_MODE || "auto") !== "hotspot") {
     cameraHomeSave:      (camIdx) => bleCameraHomeSave(camIdx),
     overlayList:         (camIdx, args) => bleOverlayList(camIdx, args),
     overlaySet:          (camIdx, args) => bleOverlaySet(camIdx, args),
+    updateStatus:        () => softwareUpdater.status(),
+    updateStart:         () => softwareUpdater.startNow("asked for over Bluetooth"),
+    onPhonesChanged:     () => softwareUpdater.noteBluetooth(),
     wifiManager,
     log: (...args) => console.log("🔵 BLE:", ...args),
   });
@@ -2437,6 +2455,10 @@ async function registerWith(credentials, {
   console.log(`✅ Device registered: ${deviceName} / ${cfg.ownerEmail} → venue ${cfg.venueName || cfg.venueId}`
             + `${cfg.tableName ? `, ${cfg.tableName}` : ""} — NetBird IP ${ip}`);
 
+  // A box ships with whatever the golden image held: bring it up to date now
+  // that it has internet and an owner (softwareUpdate.js).
+  softwareUpdater.markPending("registration");
+
   return {
     state: "registered", ip, deviceName,
     ownerEmail: cfg.ownerEmail,
@@ -4130,51 +4152,6 @@ app.get("/api/commits", requireAdmin, async (req, res) => {
 // API endpoint to deploy a specific commit or pull latest (dpadmin only).
 // Body: { commit: "<full-hash>" }  — omit or pass "latest" to update to origin/main HEAD.
 // Uses git reset --hard so the working tree always matches the target exactly.
-/**
- * Describe the change a deploy is about to make, from the currently checked-out
- * HEAD to `target`.  Runs before `git reset --hard`, so HEAD is still the
- * running version.
- *
- * `direction` is "forward" for the normal case, "rollback" when the target is
- * an ancestor of HEAD (deploying an older version from the history list) — in
- * which case `commits` lists what is being REMOVED, which is the useful thing
- * to show, and "same" when there is nothing to install.
- *
- * Never throws: a deploy must not fail because its changelog couldn't be built.
- */
-async function describeUpdate(target) {
-  const git = async (cmd) => (await execAsync(`git ${cmd}`, { cwd: __dirname })).stdout.trim();
-  const result = { from: "", to: "", direction: "same", commits: [] };
-  try {
-    result.from = await git("rev-parse --short HEAD");
-    result.to   = await git(`rev-parse --short ${target}`);
-    if (result.from === result.to) return result;
-
-    // \x1f (unit separator) can't appear in a commit subject, unlike every
-    // punctuation character a subject might legitimately contain.
-    const parse = (raw) =>
-      raw.split("\n").filter(Boolean).map((line) => {
-        const [hash, date, subject] = line.split("\x1f");
-        return { hash, date, subject };
-      });
-
-    const ahead = await git(`log --pretty=format:%h%x1f%ad%x1f%s --date=short HEAD..${target}`);
-    if (ahead) {
-      result.direction = "forward";
-      result.commits = parse(ahead);
-      return result;
-    }
-    const behind = await git(`log --pretty=format:%h%x1f%ad%x1f%s --date=short ${target}..HEAD`);
-    if (behind) {
-      result.direction = "rollback";
-      result.commits = parse(behind);
-    }
-  } catch (e) {
-    console.warn("⚠️  Could not describe update:", e.message);
-  }
-  return result;
-}
-
 app.post("/api/update", requireAdmin, async (req, res) => {
   if (req.session?.user?.username !== "dpadmin")
     return res.status(403).json({ success: false, error: "Access denied" });
@@ -4185,48 +4162,13 @@ app.post("/api/update", requireAdmin, async (req, res) => {
     return res.status(400).json({ success: false, error: "Invalid commit hash" });
 
   try {
-    // Always fetch first so we have all remote refs/objects.
-    await execAsync("git fetch origin", { cwd: __dirname });
+    // The same install the box does by itself after registering
+    // (softwareUpdate.js): fetch, reset --hard, the root migration runner. The
+    // list of commits it returns goes on the UI's restarting overlay: once that
+    // backdrop is up the admin panel behind it is unreadable, so the answer has
+    // to travel with the update.
     const target = requestedCommit === "latest" ? "origin/main" : requestedCommit;
-
-    // What is this update actually going to install?  Worked out BEFORE the
-    // reset, while HEAD still points at the running version.  The UI puts this
-    // list on the restarting overlay: once that backdrop is up the admin panel
-    // behind it is unreadable, so the answer has to travel with the update.
-    const update = await describeUpdate(target);
-
-    const { stdout, stderr } = await execAsync(`git reset --hard ${target}`, { cwd: __dirname });
-    const output = (stdout || "").trim() || (stderr || "").trim() || "No output";
-    console.log(`🔄 Deploying ${target}: ${output}`);
-    if (update.commits.length) {
-      console.log(`🔄 ${update.direction === "rollback" ? "Rolling back past" : "Installing"} ` +
-                  `${update.commits.length} commit(s): ${update.commits.map((c) => c.hash).join(", ")}`);
-    }
-
-    // Apply any host-config migrations that arrived with this update (packages,
-    // systemd units, /etc changes — things git alone can't do because we run as
-    // the unprivileged `dp` user).  The migration service is a root oneshot that
-    // blocks until finished; `systemctl start` returns non-zero if it failed.
-    // See migrations/README.md.  Tolerates boxes not yet bootstrapped (the sudo
-    // call just errors, the update still succeeds and restarts).
-    let migrations = "";
-    try {
-      await execAsync("sudo /usr/bin/systemctl start digitalpool-migrations.service",
-                      { cwd: __dirname, timeout: 600000 });
-      migrations = "Migrations applied.";
-    } catch (mErr) {
-      migrations = `Migration run reported an error: ${mErr.message}`;
-      console.error("⚠️  Migration run failed:", mErr.message);
-    }
-    // Surface the tail of the migration log so the admin sees what happened
-    // without needing to SSH in.  (Log is world-readable; created by the runner.)
-    try {
-      // last-run.log is truncated at the start of every migration run, so this
-      // shows ONLY what this update executed — not the cumulative history.
-      const { stdout: runLog } = await execAsync("cat /var/lib/digitalpool-camera/last-run.log");
-      if (runLog && runLog.trim()) migrations += "\n\n" + runLog.trim();
-    } catch { /* file may not exist yet on un-bootstrapped boxes */ }
-
+    const { output, migrations, update } = await installSoftware(target);
     res.json({ success: true, output, migrations, update });
   } catch (e) {
     return res.status(500).json({ success: false, error: e.message });

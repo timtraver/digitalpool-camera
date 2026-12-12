@@ -682,6 +682,7 @@ Requests may be sent while another is outstanding; responses can come back in an
 | `WIFI_NOT_FOUND`, `WIFI_AUTH_FAILED`, `WIFI_TIMEOUT`, `WIFI_FAILED` | WiFi connect outcomes |
 | ~~`SUBSCRIPTION_REQUIRED`~~ | **Removed 2026-11-11.** Registering a camera no longer depends on a plan, and nothing shown during registration mentions plans, pricing or Enterprise. A box talking to an older backend that still answers 402 reports `REGISTRATION_FAILED` with neutral wording rather than relaying the backend's "subscribe at…" sentence. **Since 2026-11-14 a subscription governs nothing at all** — see `ENFORCE_PACKAGES` in subscriptionManager.js. |
 | `REGISTRATION_FAILED` | Any other registration refusal. `message` carries the backend's text. |
+| `UP_TO_DATE`, `UPDATE_FAILED` | `update.start` outcomes (§6.18): nothing newer to install, or the download failed and the box will retry by itself |
 | `UNAVAILABLE` | Node isn't running. Sent by the daemon itself. |
 | `INTERNAL` | Bug. Details are in the journal. |
 
@@ -1493,6 +1494,52 @@ Intel part will advertise while connected by legacy means is still open.
 bit is computed correctly, but the daemon only re-registers the advertisement while nothing
 is connected, so today the bits that reach the air always have it clear. The app may build
 against it; it will start being true on hardware that can carry it.
+
+### 6.18 `update.start` — the latest software, straight after registering
+
+A box ships with whatever the golden image held, which can be months old by the time a
+venue sets it up. A successful registration (from the app or the web page) therefore marks
+an update as **pending**, and the box installs the latest version (`softwareUpdate.js`):
+
+- **The app (1.4.2 on) does it in front of the person.** After `register.progress`
+  `registered`, it reads `info`. While `info.update` is non-null with `checked: false`, the
+  box is still finding out, so the app asks again every couple of seconds (it is one
+  `git fetch`, typically 2-5 s). With `available: true`, it shows "Your DuoCast is updating
+  to the latest software. It will restart and be back in about a minute", then sends
+  `update.start`, waits, and reconnects. With `available: false`, it carries on as before.
+- **Older apps, and the web page, never send it.** Nobody can be told, so nobody is cut off:
+  the box waits until no phone has been connected for a minute and no camera is recording
+  a match, then installs by itself.
+
+```
+info → { ..., update: null | { pending, checked, available, installing, from, to } }
+
+update.start {}
+  → { installing: true, from: "97b932a", to: "1a2b3c4" }
+  ✗ UP_TO_DATE      nothing newer; the pending flag is cleared
+  ✗ UPDATE_FAILED   the download failed; the box retries by itself (hourly, and at start-up)
+```
+
+`scopes: GRANTED`. The link that just registered the box holds `claim` (`registeredHere`,
+§7.3), so it may send this; the owner holds `manage` later.
+
+**After the reply.** The box resets to the new version, runs the migration runner, then
+restarts the app: the Bluetooth link drops 20-40 s after the reply, and the box is
+connectable again about a minute after that, longer when the update brings migrations (an
+`apt` install can take minutes). If `ble/dp-ble.py` itself changed, the migration runner
+restarts the Bluetooth daemon too (`run-migrations.sh`). The app should keep trying to
+reconnect for at least three minutes before calling it a failure, and must not treat the
+drop as an error. A box that comes back has `info.update: null` and an `info.commit` equal
+to the `to` it was given. Compare `info.commit` (the running code's short git hash), never
+`info.version`: that is package.json's version and does not change between updates.
+
+**What gets installed.** `origin/stable` when that branch exists, else `origin/main`. It
+only ever moves a box forward: a box already ahead of the target is left alone (and
+`available` is false). The install is the same one the dpadmin "Update" button runs, so it
+can do nothing that button cannot.
+
+**The pending flag** is kept in `.software-update.json` until an install succeeds or there is
+nothing to install, so a box that lost its network or was unplugged still updates later.
 
 ## 7. Authentication
 
