@@ -20,12 +20,9 @@
  * there turns out to be nothing to install), so a box that lost its network,
  * or was unplugged, tries again after it starts up.
  *
- * What gets installed: origin/stable when that branch exists, else
- * origin/main. `stable` is moved forward on purpose (git push origin
- * main:stable) once a version has proven itself on the fleet, so a box
- * registered tomorrow never picks up something merged an hour ago. An update
- * only ever moves a box forward: a box already ahead of the target (a bench box
- * running something newer) is left alone.
+ * What gets installed: origin/main, the same as the dpadmin "Update" button.
+ * An update only ever moves a box forward: a box already ahead of main (a
+ * bench box running something newer) is left alone.
  *
  * The install itself is the same as the dpadmin "Update" button
  * (POST /api/update): git fetch, git reset --hard, the root migration runner,
@@ -197,14 +194,9 @@ class SoftwareUpdater {
 
   // ── checking ───────────────────────────────────────────────────────────
 
-  /** origin/stable when the branch exists, else origin/main. */
+  /** Always main: there is one line of releases. */
   async target() {
-    try {
-      await git("rev-parse --verify --quiet origin/stable");
-      return "origin/stable";
-    } catch {
-      return "origin/main";
-    }
+    return "origin/main";
   }
 
   /**
@@ -224,7 +216,9 @@ class SoftwareUpdater {
           at: Date.now(), available: d.direction === "forward",
           target, from: d.from, to: d.to, commits: d.commits.length,
         };
-        if (this.check.available) this.log(`${d.commits.length} commit(s) to install: ${d.from} → ${d.to} (${target})`);
+        this.log(this.check.available
+          ? `${d.commits.length} commit(s) to install: ${d.from} → ${d.to} (${target})`
+          : `checked ${target}: nothing newer than ${d.from}`);
         return this.check;
       } finally {
         this.checking = null;

@@ -1533,9 +1533,8 @@ drop as an error. A box that comes back has `info.update: null` and an `info.com
 to the `to` it was given. Compare `info.commit` (the running code's short git hash), never
 `info.version`: that is package.json's version and does not change between updates.
 
-**What gets installed.** `origin/stable` when that branch exists, else `origin/main`. It
-only ever moves a box forward: a box already ahead of the target is left alone (and
-`available` is false). The install is the same one the dpadmin "Update" button runs, so it
+**What gets installed.** `origin/main`, as the dpadmin "Update" button does. It only ever
+moves a box forward: a box already ahead of main is left alone (and `available` is false). The install is the same one the dpadmin "Update" button runs, so it
 can do nothing that button cannot.
 
 **The pending flag** is kept in `.software-update.json` until an install succeeds or there is
