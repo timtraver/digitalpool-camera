@@ -1202,6 +1202,42 @@ function rebuildStreamForOverlay(camIdx, reason) {
   return true;
 }
 
+/**
+ * The overlay a camera starts with once its box is registered: DigitalPool's
+ * stock DUOCAST Scoreboard (user_overlays 306, an is_example overlay every
+ * box is offered — digitalpool-antd registerCameraDevice listOverlays). Found
+ * by name in this camera's list, so a renumbered row still matches, then by
+ * id.
+ */
+const DEFAULT_OVERLAY_NAME = "DUOCAST Scoreboard";
+const DEFAULT_OVERLAY_ID = "306";
+
+/**
+ * After a registration, put the DUOCAST Scoreboard on every camera that is
+ * there. Every registration, not just the first: the overlay URLs name the
+ * venue and table, so whatever a re-registered box had pointed at its old
+ * ones. Best-effort and never throws — a box that cannot reach the list right
+ * now is still registered, and the overlay can be picked in the app.
+ */
+async function setDefaultOverlays(reason) {
+  for (const camIdx of [1, 2]) {
+    if (!cameraPresent(camIdx)) continue;
+    try {
+      const { overlays } = await fetchOverlayList(camIdx, { refresh: true });
+      const hit = overlays.find((o) => String(o.name || "").trim().toLowerCase() === DEFAULT_OVERLAY_NAME.toLowerCase())
+               || overlays.find((o) => String(o.id) === DEFAULT_OVERLAY_ID);
+      if (!hit) {
+        console.warn(`🎨 [Cam${camIdx}] ${DEFAULT_OVERLAY_NAME} is not in this camera's overlay list — leaving the overlay as it is`);
+        continue;
+      }
+      await bleOverlaySet(camIdx, { id: hit.id });
+      console.log(`🎨 [Cam${camIdx}] Default overlay set after ${reason}: ${hit.name} (#${hit.id})`);
+    } catch (e) {
+      console.warn(`🎨 [Cam${camIdx}] Could not set the default overlay after ${reason}: ${e.message}`);
+    }
+  }
+}
+
 async function bleOverlaySet(camIdx, args = {}) {
   const raw = args.id;
   const id = raw === null || raw === undefined || raw === NONE_OVERLAY_ID ? null : String(raw);
@@ -1329,15 +1365,52 @@ const TABLE_NAME_MAX_AGE_MS = 60 * 1000;
 let _tableNamesRefreshedAt = 0;
 let _tableNamesRefreshing = false;
 
+let _tableNamesRefresh = Promise.resolve();
+/**
+ * Refresh the table cache when it is more than a minute old. Returns the
+ * refresh in flight (or a resolved promise), so a caller that can afford to
+ * wait — the web page's status, which puts the tables in the heading — may;
+ * the BLE status does not.
+ */
 function freshenTableNames() {
   const now = Date.now();
-  if (_tableNamesRefreshing || now - _tableNamesRefreshedAt < TABLE_NAME_MAX_AGE_MS) return;
+  if (_tableNamesRefreshing || now - _tableNamesRefreshedAt < TABLE_NAME_MAX_AGE_MS) return _tableNamesRefresh;
   _tableNamesRefreshing = true;
   _tableNamesRefreshedAt = now;
-  Promise.resolve()
+  _tableNamesRefresh = Promise.resolve()
     .then(() => tableNames.refresh())
     .catch((e) => console.warn(`table names refresh: ${e.message}`))
     .finally(() => { _tableNamesRefreshing = false; });
+  return _tableNamesRefresh;
+}
+
+/** Whether a camera slot has a source that is there now: a USB device node that exists, or a configured network source. */
+function cameraPresent(camIdx) {
+  const source = getActiveSource(camIdx);
+  if (source.type === "usb") return fsSync.existsSync(source.device || (camIdx === 2 ? CAMERA_DEVICE_2 : CAMERA_DEVICE));
+  if (source.type === "rtsp") return !!source.rtspUrl;
+  if (source.type === "rtmp") return !!source.rtmpUrl;
+  if (source.type === "ndi")  return !!source.ndiName;
+  return false;
+}
+
+/**
+ * The tables the page heading names: each present camera's table label, in
+ * camera order, without repeats ("Table 2", or "Table 2" and "Table 5" when
+ * the cameras cover two tables). An empty slot is skipped even when
+ * tableNames still holds a label for it — on a one-camera box both slots can
+ * carry the same cached label. Falls back to the table the box was
+ * registered to when no camera's table is known yet.
+ */
+function headingTables(cfg) {
+  const tables = [];
+  for (const camIdx of [1, 2]) {
+    if (!cameraPresent(camIdx)) continue;
+    const label = tableNames.get(camIdx);
+    if (label && !tables.includes(label)) tables.push(label);
+  }
+  if (!tables.length && cfg.tableName) tables.push(cfg.tableName);
+  return tables;
 }
 
 /** §6.12 `stream.status`. One entry per camera slot. */
@@ -1354,13 +1427,7 @@ function bleStreamStatus() {
   const cameras = [1, 2].map((camIdx) => {
     const sc = getSC(camIdx);
     const live = _bleStream[camIdx];
-    const source = getActiveSource(camIdx);
-    let present = false;
-    if (source.type === "usb") {
-      present = fsSync.existsSync(source.device || (camIdx === 2 ? CAMERA_DEVICE_2 : CAMERA_DEVICE));
-    } else if (source.type === "rtsp") present = !!source.rtspUrl;
-    else if (source.type === "rtmp") present = !!source.rtmpUrl;
-    else if (source.type === "ndi")  present = !!source.ndiName;
+    const present = cameraPresent(camIdx);
 
     // The controller is the authority on whether a pipeline is up; the tracker
     // adds what it cannot say — that a start is still in flight, and why the
@@ -2458,6 +2525,9 @@ async function registerWith(credentials, {
   // A box ships with whatever the golden image held: bring it up to date now
   // that it has internet and an owner (softwareUpdate.js).
   softwareUpdater.markPending("registration");
+  // Every camera starts on the DUOCAST Scoreboard. Not awaited: the reply goes
+  // out now, and this is a list fetch and a redraw per camera.
+  setDefaultOverlays("registration").catch(() => {});
 
   return {
     state: "registered", ip, deviceName,
@@ -2750,6 +2820,13 @@ app.get("/api/setup/status", requireAdmin, async (req, res) => {
     const st = await netbirdGetStatus();
     netbirdIp = st.ip || null;
   } catch { /* netbird not running */ }
+  // The heading names each camera's table, and a camera moved to another
+  // table in DigitalPool should show on the next page load, not hours later.
+  // Waits for a stale cache to refresh, but never long: an offline box answers
+  // with what it has.
+  if (registered) {
+    await Promise.race([freshenTableNames(), new Promise((r) => setTimeout(r, 2500))]);
+  }
   res.json({
     registered,
     hasInternet,
@@ -2761,6 +2838,8 @@ app.get("/api/setup/status", requireAdmin, async (req, res) => {
     venueName:    cfg.venueName    || "",
     venueId:      cfg.venueId      || "",
     venueSlug:    cfg.venueSlug    || "",
+    // For the page heading: "DuoCast Camera Control - <venue> Table 2"
+    tables:       registered ? headingTables(cfg) : [],
     registeredAt: cfg.registeredAt || null,
     netbirdIp,
     subscription: subscriptionManager.getStatus(),

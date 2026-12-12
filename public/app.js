@@ -6682,8 +6682,32 @@ setInterval(loadDeviceIp, 15000);
       if (!isError) setTimeout(() => { regMsg.textContent = ""; }, 6000);
     }
 
+    /**
+     * "DuoCast Camera Control - Ariakon Table 2", or "… Table 2 and
+     * Table 5" when the cameras cover two tables. `tables` comes from
+     * /api/setup/status (each present camera's table, without repeats). A
+     * label that is only a number ("7") reads as "Table 7". With no venue
+     * (unregistered, or a reply that predates `tables`) it stays the plain
+     * product name.
+     */
+    function setPageHeading(venueName, tables) {
+      const h1 = document.getElementById("pageHeading");
+      if (!h1) return;
+      const base = "DuoCast Camera Control";
+      const labels = (Array.isArray(tables) ? tables : [])
+        .map((t) => String(t || "").trim())
+        .filter(Boolean)
+        .map((t) => (/^\d+$/.test(t) ? `Table ${t}` : t))
+        .filter((t, i, all) => all.indexOf(t) === i);
+      const where = [venueName, labels.join(" and ")].filter(Boolean).join(" ");
+      h1.textContent = venueName ? `${base} - ${where}` : base;
+      document.title = venueName ? `${base} - ${where}` : `${base} - DigitalPool`;
+    }
+
     function showRegistered(data) {
       deviceRegistered = true;
+      // A register reply carries no `tables`; the status poll that follows does
+      if (Array.isArray(data.tables) || data.venueName) setPageHeading(data.venueName || "", data.tables);
       clearInterval(noInternetPoll);
       closeRegModal();
       if (unregPrompt)      unregPrompt.style.display      = "none";
@@ -6724,6 +6748,7 @@ setInterval(loadDeviceIp, 15000);
 
     function showUnregistered(hasInternet) {
       deviceRegistered = false;
+      setPageHeading("", []);
       if (statusArea)       statusArea.style.display       = "none";
       if (registeredExtras) registeredExtras.style.display = "none"; // hide status + De-Register
       if (registeredBadge)  registeredBadge.style.display  = "none"; // hide "✓ Registered" tag
