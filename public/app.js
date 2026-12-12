@@ -86,21 +86,21 @@ function applyProtocolLocks() {
 }
 
 /**
- * Tell the operator when their own overlay has been replaced by the DigitalPool
- * branded one, so an overlay that looks "stuck" is explained rather than
- * mysterious.
+ * Tell the operator when the stream carries the DUOCAST Scoreboard whatever
+ * they pick (an account with no plan — subscriptionManager.
+ * defaultOverlayRequired()), so a choice that seems to be ignored is explained.
  */
 function applyOverlayEntitlement() {
   const note = document.getElementById("overlayPlanNote");
   const text = document.getElementById("overlayPlanText");
   if (!note || !text) return;
-  if (subscriptionFeatures.overlays) {
+  if (!(subscriptionStatus && subscriptionStatus.defaultOverlay)) {
     note.style.display = "none";
     return;
   }
   text.textContent =
-    "🏷️ Your plan streams with the DigitalPool branded overlay. Custom overlays "
-    + "(scoreboards and graphics) need the Advanced Streaming package — upgrade at digitalpool.com.";
+    "🏷️ This camera has no DigitalPool plan, so its stream carries the DUOCAST Scoreboard. "
+    + "Your own overlays come with a plan at digitalpool.com.";
   note.style.display = "";
 }
 
@@ -113,7 +113,7 @@ const PLAN_FEATURES = [
   { key: "datacenter", label: "Stream back to DigitalPool (RTSP / SRT Server output)",
     detail: "Advanced Streaming package" },
   { key: "overlays", label: "Your own overlays — scoreboards and graphics",
-    detail: "Advanced Streaming package; without it streams carry the DigitalPool overlay" },
+    detail: "Included with a plan; without one, streams carry the DUOCAST Scoreboard" },
 ];
 
 /**
@@ -5587,7 +5587,7 @@ setInterval(loadDeviceIp, 15000);
     await initRegistration();   // sets deviceRegistered + gates start button
     initRemoteAccess();
     // SSH is a dpadmin-only support control — never surface it to venue admins.
-    if (currentUser.username === "dpadmin") { initRemoteSsh(); initBrandedOverlay(); }
+    if (currentUser.username === "dpadmin") { initRemoteSsh(); initDefaultOverlay(); }
 
     // Operators can list and download recordings; only admins change retention
     // or delete footage. The API enforces the same split.
@@ -6258,63 +6258,45 @@ setInterval(loadDeviceIp, 15000);
     }
   });
 
-  // ── Branded overlay (dpadmin) ────────────────────────────────
-  // The overlay base-tier accounts carry instead of their own.  dpadmin-only:
-  // a venue admin who could edit this could blank the branding out.
-  async function initBrandedOverlay() {
-    const section  = document.getElementById("brandedOverlaySection");
-    const urlEl    = document.getElementById("brandedOverlayUrl");
-    const enabledEl= document.getElementById("brandedOverlayEnabled");
-    const refreshEl= document.getElementById("brandedOverlayRefresh");
-    const inUseEl  = document.getElementById("brandedOverlayInUse");
-    const effEl    = document.getElementById("brandedOverlayEffective");
-    const saveBtn  = document.getElementById("brandedOverlaySaveBtn");
-    const msg      = document.getElementById("brandedOverlayMsg");
+  // ── Default overlay (dpadmin, read-only) ─────────────────────
+  // What a no-plan stream carries. Shown, not set: the overlay is edited on
+  // digitalpool.com, and whether it applies is DigitalPool's answer.
+  async function initDefaultOverlay() {
+    const section = document.getElementById("defaultOverlaySection");
     if (!section) return;
-
-    const render = (d) => {
-      if (urlEl)     urlEl.value       = d.overlayUrl || "";
-      if (urlEl)     urlEl.placeholder = d.defaultUrl || "(device default)";
-      if (enabledEl) enabledEl.checked = d.enabled !== false;
-      if (refreshEl) refreshEl.value   = Math.round((d.refreshMs || 300000) / 1000);
-      if (effEl)     effEl.textContent = d.effectiveUrl || "—";
-      if (inUseEl) {
-        inUseEl.textContent = d.inUse ? "Yes — this account has no custom overlays" : "No — account has custom overlays";
-        inUseEl.style.color = d.inUse ? "#fbbf24" : "rgba(255,255,255,0.6)";
-      }
-    };
-
     try {
-      const r = await fetch("/api/branding/overlay");
-      if (r.ok) { render(await r.json()); section.style.display = "block"; }
-    } catch { /* leave hidden */ }
-
-    saveBtn?.addEventListener("click", async () => {
-      saveBtn.disabled = true;
-      if (msg) { msg.textContent = "⏳ Saving…"; msg.style.color = ""; }
-      try {
-        const r = await fetch("/api/branding/overlay", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            overlayUrl: urlEl?.value.trim() || "",
-            enabled:    !!enabledEl?.checked,
-            refreshMs:  Math.max(1, parseInt(refreshEl?.value, 10) || 300) * 1000,
-          }),
-        });
-        const d = await r.json();
-        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-        // The PUT answers with the new branded-overlay state, not the full GET
-        // shape — re-read so "in use" and the effective URL stay accurate.
-        const g = await fetch("/api/branding/overlay");
-        if (g.ok) render(await g.json());
-        if (msg) { msg.textContent = "✅ Saved"; msg.style.color = "#4ade80"; }
-      } catch (e) {
-        if (msg) { msg.textContent = `❌ ${e.message}`; msg.style.color = "#f87171"; }
-      } finally {
-        saveBtn.disabled = false;
+      const r = await fetch("/api/overlay/default");
+      if (!r.ok) return;
+      const d = await r.json();
+      const nameEl = document.getElementById("defaultOverlayName");
+      const inUseEl = document.getElementById("defaultOverlayInUse");
+      const camsEl = document.getElementById("defaultOverlayCameras");
+      const editEl = document.getElementById("defaultOverlayEdit");
+      if (nameEl) nameEl.textContent = d.name || "DUOCAST Scoreboard";
+      if (inUseEl) {
+        inUseEl.textContent = d.required
+          ? "Yes — this account has no plan"
+          : "No — this account's own overlays are used";
+        inUseEl.style.color = d.required ? "#fbbf24" : "rgba(255,255,255,0.6)";
       }
-    });
+      if (camsEl) {
+        camsEl.textContent = "";
+        for (const cam of d.cameras || []) {
+          const row = document.createElement("div");
+          row.className = "wifi-info-row";
+          const label = document.createElement("span");
+          label.className = "wifi-label";
+          label.textContent = `Camera ${cam.camera}`;
+          const value = document.createElement("code");
+          value.className = "wifi-value remote-ip-value";
+          value.textContent = (d.required ? cam.drawing : cam.url) || "—";
+          row.append(label, value);
+          camsEl.appendChild(row);
+        }
+      }
+      if (editEl) editEl.href = d.editUrl || "https://digitalpool.com/overlay-builder";
+      section.style.display = "block";
+    } catch { /* leave hidden */ }
   }
 
   // ── Subscription ─────────────────────────────────────────────

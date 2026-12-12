@@ -2978,11 +2978,6 @@ function loadBrandingConfig() {
   return cfg;
 }
 
-function saveBrandingConfig(cfg) {
-  fsSync.writeFileSync(BRANDING_FILE, JSON.stringify(cfg, null, 2));
-  _brandingCache = cfg;
-}
-
 /** The branded overlay as the renderer needs it. */
 function brandedOverlay() {
   const cfg = loadBrandingConfig();
@@ -3128,49 +3123,22 @@ async function applyEffectiveOverlay(camIdx) {
   return want;
 }
 
-// GET /api/branding/overlay — dpadmin only
-app.get("/api/branding/overlay", requireDpAdmin, (req, res) => {
-  const cfg = loadBrandingConfig();
-  const b = brandedOverlay();
+// GET /api/overlay/default — dpadmin only. Whether this box's stream is made to
+// carry Digital Pool's default overlay (no plan: subscriptionManager.
+// defaultOverlayRequired()), and what each camera draws. Read-only: the overlay
+// itself is edited on digitalpool.com, not here.
+app.get("/api/overlay/default", requireDpAdmin, (req, res) => {
+  const required = subscriptionManager.defaultOverlayRequired();
   res.json({
-    enabled:    b.enabled,
-    overlayUrl: (cfg.overlayUrl || "").trim(),
-    effectiveUrl: b.url,
-    defaultUrl: defaultBrandedUrl(),
-    refreshMs:  b.refreshMs,
-    // Whether it is actually in use right now on this device.
-    inUse:      !subscriptionManager.can("overlays"),
+    required,
+    name: DEFAULT_OVERLAY_NAME,
+    overlayId: DEFAULT_OVERLAY_ID,
+    editUrl: `https://digitalpool.com/overlay-builder/${DEFAULT_OVERLAY_ID}`,
+    cameras: [1, 2].filter((camIdx) => cameraPresent(camIdx)).map((camIdx) => {
+      const want = effectiveOverlay(getSC(camIdx));
+      return { camera: camIdx, url: defaultOverlayUrl(camIdx) || null, drawing: want.enabled ? want.url : null, forced: !!want.required };
+    }),
   });
-});
-
-// PUT /api/branding/overlay — dpadmin only.  An empty overlayUrl restores the
-// device's own /branded-overlay.html page.
-app.put("/api/branding/overlay", requireDpAdmin, express.json(), async (req, res) => {
-  // Copy, never the cached object: a validation failure below must not leave
-  // half-applied values behind in memory.
-  const cfg = { ...loadBrandingConfig() };
-  if (req.body?.enabled !== undefined) cfg.enabled = !!req.body.enabled;
-  if (req.body?.overlayUrl !== undefined) {
-    const url = String(req.body.overlayUrl || "").trim();
-    if (url && !/^https?:\/\//i.test(url))
-      return res.status(400).json({ error: "Branded overlay URL must start with http:// or https://" });
-    cfg.overlayUrl = url;
-  }
-  if (req.body?.refreshMs !== undefined) {
-    const ms = parseInt(req.body.refreshMs, 10);
-    if (!Number.isFinite(ms) || ms < 1000)
-      return res.status(400).json({ error: "refreshMs must be at least 1000" });
-    cfg.refreshMs = ms;
-  }
-  saveBrandingConfig(cfg);
-  console.log(`🏷️  Branded overlay updated: ${brandedOverlay().url} (enabled=${brandedOverlay().enabled})`);
-  // Push it to any camera currently rendering the branded overlay.
-  for (const idx of [1, 2]) {
-    try { await applyEffectiveOverlay(idx); } catch (e) {
-      console.warn(`⚠️  [Cam${idx}] could not apply new branding:`, e.message);
-    }
-  }
-  res.json({ success: true, ...brandedOverlay() });
 });
 
 // POST /api/setup/register — step 1 of registration.
