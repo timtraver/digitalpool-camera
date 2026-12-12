@@ -1212,30 +1212,88 @@ function rebuildStreamForOverlay(camIdx, reason) {
 const DEFAULT_OVERLAY_NAME = "DUOCAST Scoreboard";
 const DEFAULT_OVERLAY_ID = "306";
 
+/** How often, and how many times, setting the default overlay is tried again. */
+const DEFAULT_OVERLAY_RETRY_MS = 20 * 1000;
+const DEFAULT_OVERLAY_TRIES = 12;   // about four minutes
+let _defaultOverlayRun = null;
+
 /**
- * After a registration, put the DUOCAST Scoreboard on every camera that is
- * there. Every registration, not just the first: the overlay URLs name the
- * venue and table, so whatever a re-registered box had pointed at its old
- * ones. Best-effort and never throws — a box that cannot reach the list right
- * now is still registered, and the overlay can be picked in the app.
+ * Note at registration that every connected camera is owed the DUOCAST
+ * Scoreboard, kept in remote.json (`defaultOverlayPending`, camera -> the
+ * overlay URL it had then) so a restart straight after registering — the
+ * app's update-after-register does exactly that — still gets it done.
+ * Every registration, not just the first: the overlay URLs name the venue
+ * and table, so whatever a re-registered box had pointed at its old ones.
  */
-async function setDefaultOverlays(reason) {
+function owedDefaultOverlays() {
+  const owed = {};
   for (const camIdx of [1, 2]) {
-    if (!cameraPresent(camIdx)) continue;
-    try {
-      const { overlays } = await fetchOverlayList(camIdx, { refresh: true });
-      const hit = overlays.find((o) => String(o.name || "").trim().toLowerCase() === DEFAULT_OVERLAY_NAME.toLowerCase())
-               || overlays.find((o) => String(o.id) === DEFAULT_OVERLAY_ID);
-      if (!hit) {
-        console.warn(`🎨 [Cam${camIdx}] ${DEFAULT_OVERLAY_NAME} is not in this camera's overlay list — leaving the overlay as it is`);
-        continue;
-      }
-      await bleOverlaySet(camIdx, { id: hit.id });
-      console.log(`🎨 [Cam${camIdx}] Default overlay set after ${reason}: ${hit.name} (#${hit.id})`);
-    } catch (e) {
-      console.warn(`🎨 [Cam${camIdx}] Could not set the default overlay after ${reason}: ${e.message}`);
-    }
+    if (cameraPresent(camIdx)) owed[camIdx] = (getSC(camIdx).streamConfig && getSC(camIdx).streamConfig.overlayUrl) || "";
   }
+  return owed;
+}
+
+/**
+ * Put the DUOCAST Scoreboard on each camera owed one. DigitalPool's reads
+ * trail a fresh registration by up to a minute — listOverlays answered
+ * "Device is not registered to this venue" two seconds after one on
+ * 2026-12-12 — so a list it cannot give yet is asked for again every 20 s for
+ * about four minutes. A camera whose overlay was changed meanwhile (someone
+ * picked one in the app) is left alone. Never throws.
+ */
+function setDefaultOverlays(reason) {
+  if (_defaultOverlayRun) return _defaultOverlayRun;
+  _defaultOverlayRun = (async () => {
+    for (let attempt = 1; attempt <= DEFAULT_OVERLAY_TRIES; attempt++) {
+      const cfg = loadRemoteConfig();
+      const owed = cfg.defaultOverlayPending || {};
+      if (!Object.keys(owed).length) break;
+      if (!cfg.registered) {
+        // Removed from its venue before it got one: nothing is owed any more
+        delete cfg.defaultOverlayPending;
+        saveRemoteConfig(cfg);
+        break;
+      }
+
+      for (const key of Object.keys(owed)) {
+        const camIdx = Number(key);
+        const done = () => { delete owed[key]; };
+        const now = (getSC(camIdx).streamConfig && getSC(camIdx).streamConfig.overlayUrl) || "";
+        if (now !== owed[key]) {
+          console.log(`🎨 [Cam${camIdx}] Overlay changed since ${reason} — not setting the default`);
+          done();
+          continue;
+        }
+        try {
+          const { overlays } = await fetchOverlayList(camIdx, { refresh: true });
+          const hit = overlays.find((o) => String(o.name || "").trim().toLowerCase() === DEFAULT_OVERLAY_NAME.toLowerCase())
+                   || overlays.find((o) => String(o.id) === DEFAULT_OVERLAY_ID);
+          if (!hit) {
+            console.warn(`🎨 [Cam${camIdx}] ${DEFAULT_OVERLAY_NAME} is not in this camera's overlay list — leaving the overlay as it is`);
+          } else {
+            await bleOverlaySet(camIdx, { id: hit.id });
+            console.log(`🎨 [Cam${camIdx}] Default overlay set after ${reason}: ${hit.name} (#${hit.id})`);
+          }
+          done();
+        } catch (e) {
+          if (e.notRegistered) { done(); continue; }
+          const last = attempt === DEFAULT_OVERLAY_TRIES;
+          console.warn(`🎨 [Cam${camIdx}] Could not set the default overlay after ${reason} ` +
+                       `(try ${attempt}/${DEFAULT_OVERLAY_TRIES}${last ? ", giving up" : ""}): ${e.message}`);
+          if (last) done();
+        }
+      }
+
+      const fresh = loadRemoteConfig();
+      fresh.defaultOverlayPending = Object.keys(owed).length ? owed : undefined;
+      saveRemoteConfig(fresh);
+      if (!Object.keys(owed).length) break;
+      await new Promise((r) => setTimeout(r, DEFAULT_OVERLAY_RETRY_MS));
+    }
+  })()
+    .catch((e) => console.warn(`🎨 Default overlay: ${e.message}`))
+    .finally(() => { _defaultOverlayRun = null; });
+  return _defaultOverlayRun;
 }
 
 async function bleOverlaySet(camIdx, args = {}) {
@@ -2518,6 +2576,7 @@ async function registerWith(credentials, {
                      || (newTable ? newTable.label : "") || "";
   cfg.registered   = true;
   cfg.registeredAt = new Date().toISOString();
+  cfg.defaultOverlayPending = owedDefaultOverlays();
   saveRemoteConfig(cfg);
   console.log(`✅ Device registered: ${deviceName} / ${cfg.ownerEmail} → venue ${cfg.venueName || cfg.venueId}`
             + `${cfg.tableName ? `, ${cfg.tableName}` : ""} — NetBird IP ${ip}`);
@@ -2526,8 +2585,8 @@ async function registerWith(credentials, {
   // that it has internet and an owner (softwareUpdate.js).
   softwareUpdater.markPending("registration");
   // Every camera starts on the DUOCAST Scoreboard. Not awaited: the reply goes
-  // out now, and this is a list fetch and a redraw per camera.
-  setDefaultOverlays("registration").catch(() => {});
+  // out now, and DigitalPool may need a minute before it will list overlays.
+  setDefaultOverlays("registration");
 
   return {
     state: "registered", ip, deviceName,
@@ -8174,6 +8233,13 @@ io.on("connection", (socket) => {
 
 server.listen(PORT, async () => {
   console.log(`Camera control server running on port ${PORT}`);
+
+  // A default overlay still owed from a registration this process did not
+  // live to finish (the update-after-register restart, a power cut). After the
+  // cameras and previews have had time to come up.
+  if (loadRemoteConfig().defaultOverlayPending) {
+    setTimeout(() => setDefaultOverlays("registration (resumed after a restart)"), 20000).unref?.();
+  }
 
   // Alert here, not at the end of the boot sequence. The point of a restart
   // alert is to say the device restarted, and the boot sequence below activates
