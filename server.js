@@ -1266,8 +1266,7 @@ function setDefaultOverlays(reason) {
         }
         try {
           const { overlays } = await fetchOverlayList(camIdx, { refresh: true });
-          const hit = overlays.find((o) => String(o.name || "").trim().toLowerCase() === DEFAULT_OVERLAY_NAME.toLowerCase())
-                   || overlays.find((o) => String(o.id) === DEFAULT_OVERLAY_ID);
+          const hit = findDefaultOverlay(overlays);
           if (!hit) {
             console.warn(`🎨 [Cam${camIdx}] ${DEFAULT_OVERLAY_NAME} is not in this camera's overlay list — leaving the overlay as it is`);
           } else {
@@ -1341,7 +1340,11 @@ async function bleOverlaySet(camIdx, args = {}) {
   sc.updateOverlay({ remoteOverlayEnabled: !!url, overlayUrl: url });
 
   let hotSwapped = false;
-  if (!url) {
+  if (!url && subscriptionManager.defaultOverlayRequired()) {
+    // No plan: "No overlay" is saved as the choice, but the stream keeps
+    // Digital Pool's default overlay, so the renderer must not be stopped
+    await applyEffectiveOverlay(camIdx);
+  } else if (!url) {
     // Clearing is NOT the same path as setting, and treating it as one was the
     // bug: applyEffectiveOverlay() stops the refresh timer and nothing else, so
     // the last PNG stayed on disk and the pipeline kept drawing it. Stopping
@@ -2178,6 +2181,9 @@ subscriptionManager.init({
         .then(() => applyEffectiveOverlay(idx))
         .catch((e) => console.warn(`⚠️  [Cam${idx}] overlay retarget failed:`, e.message));
     }
+    // No plan: the DUOCAST Scoreboard goes on, rebuilding a stream that has no
+    // overlay element to draw it into
+    if (status.defaultOverlay) enforceDefaultOverlay("subscription changed").catch(() => {});
   },
 });
 
@@ -2988,6 +2994,73 @@ function brandedOverlay() {
   };
 }
 
+// ── Digital Pool's default overlay ──────────────────────────────────────────
+// An account with no plan streams the DUOCAST Scoreboard — Digital Pool's own
+// overlay, served from digitalpool.com and edited there — whatever is picked
+// on the box (subscriptionManager.defaultOverlayRequired()). Its URL names the
+// camera's venue and table, so it is taken from the camera's own overlay list
+// whenever one is fetched, kept in remote.json (defaultOverlayUrls) for a box
+// that starts offline, and built from the venue and table as a last resort.
+
+/** The DUOCAST Scoreboard in an overlay list: by name, then by its id. */
+function findDefaultOverlay(overlays) {
+  return (overlays || []).find((o) => String(o.name || "").trim().toLowerCase() === DEFAULT_OVERLAY_NAME.toLowerCase())
+      || (overlays || []).find((o) => String(o.id) === DEFAULT_OVERLAY_ID)
+      || null;
+}
+
+function rememberDefaultOverlayUrl(camIdx, overlays) {
+  const hit = findDefaultOverlay(overlays);
+  if (!hit || !hit.url) return;
+  const cfg = loadRemoteConfig();
+  const urls = cfg.defaultOverlayUrls || {};
+  if (urls[camIdx] === hit.url) return;
+  urls[camIdx] = hit.url;
+  cfg.defaultOverlayUrls = urls;
+  saveRemoteConfig(cfg);
+}
+
+/** A table's slug as digitalpool.com makes one from its label ("Table 2" → "table-2"). */
+function tableSlugFromLabel(label) {
+  return String(label || "").trim().toLowerCase()
+    .replace(/[*+~.,()"#!:/@]/g, "")
+    .replace(/\s+/g, "-");
+}
+
+/** The DUOCAST Scoreboard's URL for a camera, or "" when the box cannot tell its venue. */
+function defaultOverlayUrl(camIdx) {
+  const cfg = loadRemoteConfig();
+  const known = cfg.defaultOverlayUrls && cfg.defaultOverlayUrls[camIdx];
+  if (known) return known;
+  const table = tableSlugFromLabel(tableNames.get(camIdx) || cfg.tableName);
+  if (!cfg.venueSlug || !table) return "";
+  return `https://digitalpool.com/venues/${encodeURIComponent(cfg.venueSlug)}/tables/${encodeURIComponent(table)}/overlays/${DEFAULT_OVERLAY_ID}`;
+}
+
+/**
+ * When the default is required: learn each present camera's URL from its
+ * overlay list, retarget the renderer, and rebuild a running stream that was
+ * built without an overlay element (it would otherwise carry nothing until
+ * its next start). Never throws.
+ */
+async function enforceDefaultOverlay(reason) {
+  if (!subscriptionManager.defaultOverlayRequired()) return;
+  for (const camIdx of [1, 2]) {
+    if (!cameraPresent(camIdx)) continue;
+    try { await fetchOverlayList(camIdx, { refresh: true }); }
+    catch (e) { console.warn(`🎨 [Cam${camIdx}] default overlay: could not refresh the overlay list (${e.message}) — using ${defaultOverlayUrl(camIdx) || "nothing yet"}`); }
+    try {
+      const want = await applyEffectiveOverlay(camIdx);
+      const sc = getSC(camIdx);
+      if (want && want.enabled && sc.isStreaming && !sc.pipelineHasOverlayElement) {
+        rebuildStreamForOverlay(camIdx, `Default overlay required (${reason})`);
+      }
+    } catch (e) {
+      console.warn(`🎨 [Cam${camIdx}] default overlay: ${e.message}`);
+    }
+  }
+}
+
 /**
  * Which graphics overlay a camera should actually render, after entitlements.
  * Every place that starts, stops or builds an overlay goes through this, so the
@@ -3007,6 +3080,13 @@ function effectiveOverlay(sc, configOverride) {
     refreshMs: 0,          // 0 = leave the renderer's configured cadence alone
     branded: false,
   };
+  // An account with no plan carries Digital Pool's default overlay, whatever
+  // is picked here — "No overlay" included. Before can(): this holds whether
+  // or not ENFORCE_PACKAGES is on.
+  if (subscriptionManager.defaultOverlayRequired()) {
+    const url = defaultOverlayUrl(sc === streamController2 ? 2 : 1);
+    if (url) return { enabled: true, url, zoom: 100, refreshMs: 0, branded: false, required: true };
+  }
   if (subscriptionManager.can("overlays")) return own;
 
   const branded = brandedOverlay();
@@ -3317,6 +3397,9 @@ async function wipeDeviceLocally({ reason = "deregistered" } = {}) {
   cfg.userId       = "";
   cfg.tableId      = "";
   cfg.tableName    = "";
+  // Both name the venue it is leaving
+  delete cfg.defaultOverlayUrls;
+  delete cfg.defaultOverlayPending;
   saveRemoteConfig(cfg);
   // The cached subscription belonged to the previous owner's account — drop it
   // so the next registration decides the entitlement from scratch.
@@ -4906,6 +4989,7 @@ async function fetchOverlayList(camIdx, { refresh = false } = {}) {
     .filter((o) => o.url);
 
   _overlayListCache[camIdx] = { at: Date.now(), overlays };
+  rememberDefaultOverlayUrl(camIdx, overlays);
   return { overlays, cached: false };
 }
 
@@ -8239,6 +8323,11 @@ server.listen(PORT, async () => {
   // cameras and previews have had time to come up.
   if (loadRemoteConfig().defaultOverlayPending) {
     setTimeout(() => setDefaultOverlays("registration (resumed after a restart)"), 20000).unref?.();
+  }
+  // A box with no plan learns its DUOCAST Scoreboard URL fresh (a camera may
+  // have moved table) once the cameras are up
+  if (subscriptionManager.defaultOverlayRequired()) {
+    setTimeout(() => enforceDefaultOverlay("start-up"), 25000).unref?.();
   }
 
   // Alert here, not at the end of the boot sequence. The point of a restart

@@ -87,6 +87,14 @@ reported, so registration, streaming, every output mode and the venue's own over
 on an account with no plan at all. `streamStartGate()` requires only that the device is
 *registered*.
 
+**One exception, independent of `ENFORCE_PACKAGES` (2026-12-12):** what is *drawn* on a
+no-plan stream. When DigitalPool's answer says the stream must carry the default scoreboard
+(no active subscription, `overlays: false`, `stock_overlays_only`, or `stream.watermark`),
+`defaultOverlayRequired()` is true and `effectiveOverlay()` composites the DUOCAST Scoreboard
+(overlay 306, served from digitalpool.com for the camera's venue/table) whatever is picked
+locally, "No overlay" included. Nothing is blocked by it. Registration also sets every camera
+to the DUOCAST Scoreboard as its starting overlay, whatever the plan.
+
 The manager still runs, still checks every 14 days and still reports truthfully —
 `getStatus()` keeps the real `active`/`plan`/`status`, Admin Settings shows the plan, and
 the camera's own UI may link to digitalpool.com (that restriction applies only to the

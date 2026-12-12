@@ -156,6 +156,12 @@ const EMPTY_STATE = {
   lastError:     "",
   lastErrorAt:   null,
   source:        "",     // "registration" | "check"
+  // What DigitalPool says this account's stream must carry, from the same
+  // answer (digitalpool-antd lib/duocastLicense.js): `stream` is
+  // { ads, watermark } and `stockOverlaysOnly` that only Digital Pool's own
+  // overlays may be drawn. null = not said. See defaultOverlayRequired().
+  stream:            null,
+  stockOverlaysOnly: null,
 };
 
 let state = { ...EMPTY_STATE };
@@ -306,7 +312,17 @@ function parseSubscription(body) {
   if (active === null) return miss;
   // A lapsed account holds no packages, whatever the flags happen to say.
   const features = active ? parseFeatures(sub, body) : { overlays: false, datacenter: false };
-  return { known: true, active, plan, status, expiresAt, features };
+
+  // What the stream must carry. Read whatever enforcement is set to: it is
+  // what defaultOverlayRequired() acts on.
+  const rawStream = [sub.stream, body.stream].find((v) => v && typeof v === "object" && !Array.isArray(v));
+  const stream = rawStream
+    ? { ads: rawStream.ads === true, watermark: rawStream.watermark === true }
+    : null;
+  const featureMap = [sub.features, body.features].find((v) => v && typeof v === "object" && !Array.isArray(v)) || {};
+  const stockOverlaysOnly = typeof featureMap.stock_overlays_only === "boolean" ? featureMap.stock_overlays_only : null;
+
+  return { known: true, active, plan, status, expiresAt, features, stream, stockOverlaysOnly };
 }
 
 // ── Applying a result ────────────────────────────────────────────────────────
@@ -315,7 +331,7 @@ const sameFeatures = (a, b) => FEATURES.every((f) => a[f] === b[f]);
 
 function applyParsed(parsed, source) {
   const before = { active: state.active, plan: state.plan, status: state.status,
-                   features: { ...state.features } };
+                   features: { ...state.features }, defaultOverlay: defaultOverlayRequired() };
   const now = new Date().toISOString();
   state.active        = parsed.active;
   // Keep a remembered plan name only while the account is still entitled —
@@ -324,6 +340,8 @@ function applyParsed(parsed, source) {
   state.status        = parsed.status || (parsed.active ? "active" : "none");
   state.expiresAt     = parsed.expiresAt !== null ? parsed.expiresAt : state.expiresAt;
   state.features      = { ...EMPTY_FEATURES, ...(parsed.features || {}) };
+  state.stream            = parsed.stream === undefined ? null : parsed.stream;
+  state.stockOverlaysOnly = parsed.stockOverlaysOnly === undefined ? null : parsed.stockOverlaysOnly;
   state.lastCheckedAt = now;
   state.lastSuccessAt = now;
   state.source        = source;
@@ -333,7 +351,8 @@ function applyParsed(parsed, source) {
   save();
 
   const changed = before.active !== state.active || before.plan !== state.plan
-               || before.status !== state.status || !sameFeatures(before.features, state.features);
+               || before.status !== state.status || !sameFeatures(before.features, state.features)
+               || before.defaultOverlay !== defaultOverlayRequired();
   if (changed) {
     const label = state.plan ? `${state.plan}${state.status ? ` (${state.status})` : ""}` : (state.status || "—");
     const pkgs = FEATURES.filter((f) => state.features[f] !== false).join(", ") || "none";
@@ -665,6 +684,30 @@ function clear() {
   notify();
 }
 
+/**
+ * Must this box's stream carry Digital Pool's default overlay (the DUOCAST
+ * Scoreboard, hosted on digitalpool.com) whatever overlay is picked locally?
+ *
+ * Deliberately independent of ENFORCE_PACKAGES: nothing is *blocked* by it —
+ * the box still streams anywhere, to anything — it only decides what is drawn
+ * over the picture. An account with no plan streams "the default scoreboard
+ * with the Digital Pool watermark and ads" (digitalpool-antd
+ * lib/duocastLicense.js, decided 2026-11-15), and DigitalPool says so in
+ * every answer: no active subscription, overlays withheld, stock overlays
+ * only, or a stream that must carry the watermark.
+ *
+ * Fails open like everything else here: a box DigitalPool has never answered
+ * (never registered, or offline since) draws what it was set to.
+ */
+function defaultOverlayRequired() {
+  if (state.active === null) return false;
+  if (state.active === false) return true;
+  if (state.features.overlays === false) return true;
+  if (state.stockOverlaysOnly === true) return true;
+  if (state.stream && state.stream.watermark === true) return true;
+  return false;
+}
+
 /** Serialisable view for the API/UI. */
 function getStatus() {
   const g = gate();
@@ -685,6 +728,8 @@ function getStatus() {
     code:          g.code,
     message:       g.message,
     features:      features(),
+    // The stream carries Digital Pool's default overlay, whatever is picked
+    defaultOverlay: defaultOverlayRequired(),
     // Which Output Modes the UI should lock, so it does not have to know the
     // protocol→package mapping.
     lockedProtocols: [...DATACENTER_PROTOCOLS].filter((p) => !!gateProtocol(p)),
@@ -694,7 +739,7 @@ function getStatus() {
 module.exports = {
   init, start, stop,
   setOnDeviceRemoved: (fn) => { onDeviceRemoved = fn; },
-  checkNow, gate, gateProtocol, can, features, getStatus, clear,
+  checkNow, gate, gateProtocol, can, features, getStatus, clear, defaultOverlayRequired,
   recordRegistrationResult, classifyRegistration, parseSubscription,
   FEATURES, DATACENTER_PROTOCOLS, STATE_FILE,
 };
