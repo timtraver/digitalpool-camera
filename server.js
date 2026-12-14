@@ -28,6 +28,7 @@ const { AlertMailer } = require("./alertMailer");
 const { callDigitalPoolFunction } = require("./digitalpoolApi");
 const subscriptionManager = require("./subscriptionManager");
 const { SoftwareUpdater, install: installSoftware } = require("./softwareUpdate");
+const { BoxHeartbeat } = require("./boxHeartbeat");
 
 // Local match recording, armed by a remote RTSP reader (i.e. Wowza pulling).
 // Paths match streamController.js:67 — camera 1 publishes to `live`, camera 2
@@ -415,6 +416,40 @@ const softwareUpdater = new SoftwareUpdater({
   },
 });
 softwareUpdater.start();
+
+// Reporting in to DigitalPool every couple of minutes (boxHeartbeat.js), so
+// /admin/duocast-boxes shows which boxes are up — nothing can reach a box from
+// that page, so the box tells it instead. Registered or not: the server accepts a
+// box it shipped, and refuses (and we back off from) a MAC it does not know.
+const boxHeartbeat = new BoxHeartbeat({
+  repoDir: __dirname,
+  getIdentity: () => {
+    const cfg = loadRemoteConfig();
+    return {
+      registered: isRegistered(),
+      macAddress: cfg.macAddress || getPrimaryMac(),
+      venueId:    cfg.venueId    || "",
+      deviceId:   cfg.deviceId   || "",
+      netbirdIp:  cfg.netbirdIp  || "",
+    };
+  },
+  getCameras: async () => {
+    const cams = [];
+    for (const [camera, sc] of [[1, streamController], [2, streamController2]]) {
+      let readers = 0;
+      try {
+        const p = await mediamtxGet(`/v3/paths/get/${sc.mediamtxPathName}`);
+        readers = Array.isArray(p.readers) ? p.readers.length : 0;
+      } catch { /* path not published: no readers */ }
+      cams.push({ camera, streaming: !!sc.isStreaming, readers });
+    }
+    return cams;
+  },
+  getLocalIp: () => getLocalWanIp(),
+  call: (payload) =>
+    callDigitalPoolFunction(process.env.DIGITALPOOL_REGISTER_FUNCTION || "registerCameraDevice", payload, { timeout: 15000 }),
+});
+boxHeartbeat.start();
 
 // BLE onboarding bridge — the Node half of the phone-sets-the-network flow.
 // ble/dp-ble.py owns the radio and connects to the socket this opens; see

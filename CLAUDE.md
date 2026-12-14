@@ -77,6 +77,14 @@ by headless Chromium (`puppeteer-core`) with native transparency. Writes to
 `/tmp/graphics-overlay.png`. Restarts Chromium hourly to bound memory growth (Chrome orphans are
 also killed by the service's `ExecStopPost`).
 
+**`boxHeartbeat.js`** — reports in every ~2 minutes (POST `registerCameraDevice` action
+`heartbeat`, authorised by MAC) with commit, uptime, per-camera streaming/readers,
+temperature and `rescued_by_watchdog` (this boot followed a `dp-oc-watchdog` reset). The
+backend keeps the last report per box in RTDB `duocastBoxes/health/<mac>`, and
+`/admin/duocast-boxes` shows Online / Offline from it — a box is offline when its reports
+stop. The server sets the interval (`interval_s` in its answer); a 4xx (an older backend
+or an unknown MAC) backs the box off to hourly.
+
 **`authManager.js`** — bcrypt users persisted to `users.json`; guards `requireAuth`/`requireAdmin`.
 
 **`subscriptionManager.js`** — **nothing is gated on a subscription** (changed
