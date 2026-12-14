@@ -182,8 +182,15 @@ serves SRT on **8891**, camera 2 on **8892**.
   triggered the kernel OOM killer, which took down the WiFi driver. The cgroup cap makes the
   kernel kill only this service (→ `Restart=always`) instead of random system processes.
 - `OOMScoreAdjust=-900` protects Node itself. Watchdog is deliberately **not** per-service
-  (keepalives from `execFile` children get rejected and killed the service every ~60s);
-  last-resort protection is the hardware watchdog in `/etc/systemd/system.conf.d/watchdog.conf`.
+  (keepalives from `execFile` children get rejected and killed the service every ~60s).
+- **Last-resort protection is `dp-oc-watchdog.service` (migration 0035), not `/dev/watchdog`.**
+  The iTCO watchdog systemd pets (`system.conf.d/watchdog.conf`, 0019) **cannot reset these
+  Alder Lake-N boards**: the BIOS routes its timeout to an SMI and locks that
+  (`TCO_EN=1`, `TCO_LOCK=1`), so a box with a dead kernel stays dead — proven by crash test
+  on 2026-12-13. The Intel *OC* watchdog (PMC I/O `0x1854`) does reset them and is not
+  locked; `watchdog/dp-oc-watchdog.c` arms it and pets it after an fsync'd heartbeat. It
+  needs 32-bit port writes (byte writes are ignored). A boot it rescued logs
+  `THE PREVIOUS BOOT ENDED IN A WATCHDOG RESET` in `journalctl -u dp-oc-watchdog`.
 
 ## Reference docs in the repo
 
