@@ -207,6 +207,11 @@ sync
 #
 # 50-cloud-init.yaml is deliberately NOT excluded: that is the base ethernet
 # config, has no secrets, and the unit needs it to come up on a cable.
+#
+# /var/lib/dp-oc-watchdog holds the master's last pet and its boot history (0036).
+# Carried over, every new unit's first boot would report the master's mid-capture
+# heartbeat as a boot that ended without a clean shutdown. Left out, the first boot
+# logs "no heartbeat from a previous run" and the service recreates the directory.
 log "Streaming root filesystem (this is the long part)…"
 exec tar --numeric-owner --xattrs --acls -p -S --one-file-system \
     --warning=no-file-changed --ignore-failed-read \
@@ -224,5 +229,6 @@ exec tar --numeric-owner --xattrs --acls -p -S --one-file-system \
     --exclude='./etc/netplan/90-NM-*.yaml' \
     --exclude='./etc/NetworkManager/system-connections/*' \
     --exclude='./var/lib/NetworkManager/*' \
+    --exclude='./var/lib/dp-oc-watchdog/*' \
     -I 'zstd -T0 -3' \
     -C / -cf - .
