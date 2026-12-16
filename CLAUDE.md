@@ -199,6 +199,10 @@ serves SRT on **8891**, camera 2 on **8892**.
   locked; `watchdog/dp-oc-watchdog.c` arms it and pets it after an fsync'd heartbeat. It
   needs 32-bit port writes (byte writes are ignored). A boot it rescued logs
   `THE PREVIOUS BOOT ENDED IN A WATCHDOG RESET` in `journalctl -u dp-oc-watchdog`.
+  **It is not proven against every freeze:** 85E4 froze on 2026-12-15 and was not reset.
+  Since 0036 every start appends how the previous boot ended (clean stop, watchdog reset,
+  or neither, plus the last pet time) to `/var/lib/dp-oc-watchdog/history`, which a log
+  flood cannot rotate away. Read that file first after any freeze.
 
 ## Reference docs in the repo
 
