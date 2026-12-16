@@ -654,6 +654,11 @@ class BleDaemon:
         self.advertising = False
         self._adv_reassert_failures = 0
         self._adv_blocked_while_connected = False
+        # AlreadyExists replacements since the last successful register, and
+        # whether a replace is already queued. Both exist to stop a retry loop
+        # that ran unbounded on 85E4 and f014 (2026-12-15): see _schedule_replace.
+        self._adv_exists_retries = 0
+        self._replace_pending = False
         self.gatt_registered = False
 
         # The ATT MTU of the current link, learned from the first write and
@@ -827,6 +832,7 @@ class BleDaemon:
 
         def ok():
             self.advertising = True
+            self._adv_exists_retries = 0
             log("advertising as %s, state bits 0x%02x" % (self.local_name, self.state_bits))
 
         def failed(error):
@@ -837,10 +843,22 @@ class BleDaemon:
                 # bits that never went on the air — which is precisely what
                 # happened on 2026-11-11: the box advertised `state none` while
                 # its log said 0x06, so the app's badges were wrong and nobody
-                # could tell from the box. Drop it and try once more.
-                log("advertisement already registered with stale data — replacing it")
+                # could tell from the box. Drop it and try again — but the
+                # retry must UNREGISTER first (re-registering alone just gets
+                # AlreadyExists back, forever), and it must be bounded: on
+                # 2026-12-15 this branch, re-entered by the 60 s self-check,
+                # stacked thousands of endless chains and logged ~530 lines/s
+                # until 85E4 froze. After 3 tries, leave it to the self-check.
                 self.advertising = False
-                GLib.timeout_add(300, self._replace_advertisement)
+                self._adv_exists_retries += 1
+                if self._adv_exists_retries > 3:
+                    if self._adv_exists_retries == 4:
+                        log("advertisement still AlreadyExists after 3 replacements "
+                            "— leaving it to the 60 s self-check")
+                    return
+                log("advertisement already registered with stale data — replacing it")
+                self.unregister_advertisement(force=True)
+                self._schedule_replace(300)
                 return
             self.advertising = False
             if self.connections:
@@ -965,10 +983,24 @@ class BleDaemon:
         if not self.adapter_path or onboarding_mode() == "hotspot":
             return
         self.unregister_advertisement(force=True)
-        GLib.timeout_add(250, self._replace_advertisement)
+        self._schedule_replace(250)
+
+    def _schedule_replace(self, ms):
+        """Queue one _replace_advertisement, unless one is already queued.
+
+        Every path that wants a replacement (a refresh, an AlreadyExists, a
+        failed on-air check) goes through here, so however many of them fire
+        at once there is only ever a single replacement in flight — never a
+        growing set of independent retry chains.
+        """
+        if self._replace_pending:
+            return
+        self._replace_pending = True
+        GLib.timeout_add(ms, self._replace_advertisement)
 
     def _replace_advertisement(self):
         """Register the advertisement, then confirm the controller took it."""
+        self._replace_pending = False
         if onboarding_mode() == "hotspot" or not self.adapter_path:
             return False
         if self.connections and self._adv_blocked_while_connected:
@@ -997,7 +1029,7 @@ class BleDaemon:
         self._adv_reassert_failures += 1
         if self._adv_reassert_failures < 3:
             self.advertising = False
-            GLib.timeout_add(500, self._replace_advertisement)
+            self._schedule_replace(500)
         elif self.connections:
             # Not a fault — this controller simply cannot do both. Remember it,
             # so no later connection pays for rediscovering the fact. Retrying
@@ -1066,6 +1098,7 @@ class BleDaemon:
         self.advertising = False
         self._adv_reassert_failures = 0
         self._adv_blocked_while_connected = False
+        self._adv_exists_retries = 0
         self.gatt_registered = False
         self.agent_registered = False
         self.adapter_path = None
