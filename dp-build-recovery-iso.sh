@@ -217,18 +217,26 @@ STOCK_EOF
     cp "$STOCK" "$GRUBCFG"
     # file:// (not a bare path) because cloud-init deprecated schemeless NoCloud
     # seeds; `\;` because an unescaped semicolon ends a GRUB command.
+    #
+    # systemd.mask=systemd-networkd-wait-online.service: the live environment
+    # otherwise holds cloud-init (and so subiquity, and so our early-command)
+    # until a network comes up — "Waiting for cloud-init…" for the full 2-minute
+    # timeout on a bench unit with no cable. The flash needs no network at all,
+    # so we skip the wait rather than shorten it. Only our two entries get it;
+    # the stock Ubuntu entries above are left as Ubuntu ships them.
+    NOWAIT="systemd.mask=systemd-networkd-wait-online.service"
     cat >> "$GRUBCFG" <<GRUB_EOF
 
 # ── DigitalPool Camera (added by dp-build-recovery-iso.sh) ─────────────────────
 menuentry 'DigitalPool Camera — AUTOMATIC INSTALL (erases the internal disk)' --id dp-auto {
 	set gfxpayload=keep
-	linux	${KPATH} ${KARGS} autoinstall ds=nocloud\\;s=file:///cdrom/dp/seed/ ---
+	linux	${KPATH} ${KARGS} ${NOWAIT} autoinstall ds=nocloud\\;s=file:///cdrom/dp/seed/ ---
 	initrd	${IPATH}
 }
 
 menuentry 'DigitalPool Camera — manual restore shell (erases nothing by itself)' --id dp-manual {
 	set gfxpayload=keep
-	linux	${KPATH} ${KARGS} dp.manual ---
+	linux	${KPATH} ${KARGS} ${NOWAIT} dp.manual ---
 	initrd	${IPATH}
 }
 
