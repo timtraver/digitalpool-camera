@@ -605,6 +605,17 @@ streamController.on("fps", (fps) => {
   io.emit("streamFps", { fps, cameraIndex: 1 });
 });
 
+// Audio level meter, ~15/s per streaming camera (streamController
+// _spawnAudioFfmpeg). Volatile: a browser that falls behind drops meter
+// frames rather than queueing them, and with no browser connected nothing is
+// sent at all. null = that camera's audio stopped.
+for (const [sc, cameraIndex] of [[streamController, 1], [streamController2, 2]]) {
+  sc.on("audioLevel", (lv) => {
+    if (io.engine.clientsCount === 0) return;
+    io.volatile.emit("audioLevel", { cameraIndex, ...(lv || { peak: null, rms: null }) });
+  });
+}
+
 streamController.on("bitrate", (mbps) => {
   io.emit("streamBitrate", { mbps, cameraIndex: 1 });
 });
@@ -6074,6 +6085,51 @@ app.get("/api/stream/config", (req, res) => {
 // URL matches the interface this connection arrived on, which is guaranteed to
 // be one of MediaMTX's ICE candidates (it's a live local interface).
 // This fixes NetBird, hotspot, and any other non-LAN interface automatically.
+// ── Viewer page (public/viewer.html) ─────────────────────────────────────────
+// What the large viewer should play for a camera. The stream itself (live /
+// live2: 1080p30 as it goes out, overlays and all) when it is being published
+// locally as H.264 — browsers cannot play H.265 over WebRTC, and SRT output is
+// not published to MediaMTX at all — otherwise the preview.
+//
+// A viewer that reached the box remotely (NetBird 100.64/10, or through the
+// cameras.digitalpool.com proxy) gets the preview unless it asks for the full
+// stream with ?full=1: a 1080p30 copy would leave over the venue's upload,
+// which the broadcast is already limited by.
+app.get("/api/viewer/source", requireAuth, async (req, res) => {
+  const cam = parseInt(req.query.cam, 10) === 2 ? 2 : 1;
+  const sc = getSC(cam);
+  const livePath = sc.rtspPath.replace(/^\//, "");
+  const previewPath = sc.previewPath.replace(/^\//, "");
+  let local = req.socket.localAddress || "";
+  if (local.startsWith("::ffff:")) local = local.slice(7);
+  const m = /^100\.(\d+)\./.exec(local);
+  const remote = !!req.headers["x-forwarded-for"] || (m && +m[1] >= 64 && +m[1] <= 127);
+
+  let tracks = null;
+  try {
+    const r = await fetch(`http://127.0.0.1:9997/v3/paths/get/${livePath}`, { signal: AbortSignal.timeout(1500) });
+    if (r.ok) {
+      const p = await r.json();
+      if (p.ready) tracks = p.tracks || [];
+    }
+  } catch (_) { /* MediaMTX unreachable → preview */ }
+
+  let reason = null;
+  if (!tracks) reason = "not-streaming";
+  else if (!tracks.includes("H264")) reason = "codec";          // H.265, or no local publish
+  else if (remote && req.query.full !== "1") reason = "remote";
+
+  res.json({
+    success: true,
+    camera: cam,
+    path: reason ? previewPath : livePath,
+    kind: reason ? "preview" : "stream",
+    reason,                       // null | not-streaming | codec | remote
+    remote,
+    name: (typeof getDisplayName === "function" ? getDisplayName() : "DuoCast") + ` · Camera ${cam}`,
+  });
+});
+
 app.get("/api/stream/whep-base", requireAuth, (req, res) => {
   let host = req.socket.localAddress || "127.0.0.1";
   // Strip IPv6-mapped IPv4 prefix (e.g. ::ffff:192.168.1.81 → 192.168.1.81)

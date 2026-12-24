@@ -8,6 +8,26 @@ const tsTimestamps = require("./tsTimestamps");
 const audioFilter = require("./audioFilter");
 const { hdmiTapSocket } = require("./hdmiOutput");
 
+// Audio level meter (web UI). astats measures each audio frame (~21 ms at
+// 48 kHz) and ametadata prints the result to fd 3, a pipe _spawnAudioFfmpeg()
+// opens and reads. Peak and RMS per channel only — the full astats set is
+// dozens of values per frame. Both filters only read, so the audio that
+// reaches the encoder is untouched.
+const AUDIO_METER_FILTER =
+  "astats=metadata=1:reset=1:measure_perchannel=Peak_level+RMS_level:measure_overall=none," +
+  // pipe:3, not /dev/fd/3: Node hands a child a socket pair, not a pipe, and
+  // open("/dev/fd/3") on a socket fails (ENXIO), while ffmpeg's pipe: writes the fd
+  // directly. The colon is escaped TWICE (two backslashes at runtime): -af is
+  // unescaped by the graph parser and again by the option parser, and with one
+  // backslash ffmpeg wrote to a file named "pipe" in the working directory.
+  // direct=1 flushes every frame: without it ffmpeg buffers 32 KB and the
+  // meter arrived in bursts 3-4 s apart (measured).
+  "ametadata=mode=print:direct=1:file=pipe\\\\:3";
+// ~15 updates a second: smooth enough to bounce, and the browser animates in
+// between. Each update carries the LOUDEST values since the last one, so a
+// transient between updates is never lost.
+const AUDIO_METER_INTERVAL_MS = 66;
+
 // ── Stream keys ──────────────────────────────────────────────────────────────
 /**
  * A push destination with its stream key masked: the scheme, host and
@@ -1080,6 +1100,10 @@ class StreamController extends EventEmitter {
           "aresample=48000:async=10000",
           musicFilter ? "aformat=channel_layouts=mono" : null,
           musicFilter,
+          // Level meter for the web UI — LAST, so it measures what viewers
+          // hear (after the music filter, which makes it mono). See
+          // _spawnAudioFfmpeg(): the numbers leave on fd 3.
+          AUDIO_METER_FILTER,
         ].filter(Boolean).join(",");
         this._audioFilterLatencySec = musicFilter ? audioFilter.LATENCY_SEC : 0;
         console.log(`🎚️  [Cam${this.streamId}] ${audioDeviceBusy
@@ -1262,9 +1286,7 @@ class StreamController extends EventEmitter {
           // scheduler can preempt ffmpeg's ALSA capture thread long enough to cause
           // a buffer underrun → audible choppiness that worsens over many hours.
           // nice -n -5 keeps ffmpeg competitive without requiring root/SCHED_FIFO.
-          this.ffmpegProcess = spawn("ffmpeg", ffmpegArgs, {
-            stdio: ["pipe", "pipe", "pipe"],
-          });
+          this.ffmpegProcess = this._spawnAudioFfmpeg(ffmpegArgs);
 
           // Write the first chunk manually, then hand off to pipe().
           this.ffmpegProcess.stdin.write(firstChunk);
@@ -1330,7 +1352,7 @@ class StreamController extends EventEmitter {
                 const retryArgs = [...silentAudioArgs, ...ffmpegVideoArgs, ...ffmpegOutputArgs];
                 console.log("🔄 Retrying ffmpeg with silent audio:", retryArgs.join(" "));
 
-                this.ffmpegProcess = spawn("ffmpeg", retryArgs, { stdio: ["pipe", "pipe", "pipe"] });
+                this.ffmpegProcess = this._spawnAudioFfmpeg(retryArgs);
                 gstStdout.pipe(this.ffmpegProcess.stdin);
 
                 let retryStderrBuf = "";
@@ -1472,6 +1494,64 @@ class StreamController extends EventEmitter {
 
       return { success: false, error: error.message };
     }
+  }
+
+  /**
+   * Spawn the audio/mux ffmpeg with a 4th pipe for the level meter, and read it.
+   *
+   * fd 3 MUST be drained for as long as ffmpeg runs: if its pipe filled,
+   * ffmpeg would block writing the meter and the audio — and the stream with
+   * it — would stall. So the reader never pauses and never throws.
+   *
+   * Emits "audioLevel" { peak: [dBFS…], rms: [dBFS…] } (one entry per channel,
+   * -120 for silence) about 15 times a second, and null when ffmpeg exits.
+   */
+  _spawnAudioFfmpeg(args) {
+    const proc = spawn("ffmpeg", args, { stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    const meter = proc.stdio[3];
+    if (!meter) return proc;
+    meter.setEncoding("utf8");
+    let buf = "";
+    let frame = null;          // levels of the audio frame being read
+    let win = null;            // loudest values since the last emit
+    let lastEmit = 0;
+    const commit = () => {
+      if (!frame || !frame.peak.length) return;
+      if (!win) win = { peak: [], rms: [] };
+      frame.peak.forEach((v, i) => { win.peak[i] = Math.max(win.peak[i] ?? -120, v); });
+      frame.rms.forEach((v, i) => { win.rms[i] = Math.max(win.rms[i] ?? -120, v); });
+      const now = Date.now();
+      if (now - lastEmit >= AUDIO_METER_INTERVAL_MS) {
+        lastEmit = now;
+        const round = (a) => Array.from(a, (v) => Math.round((v ?? -120) * 10) / 10);
+        this.emit("audioLevel", { peak: round(win.peak), rms: round(win.rms) });
+        win = null;
+      }
+    };
+    meter.on("data", (chunk) => {
+      try {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (line.startsWith("frame:")) {
+            commit();
+            frame = { peak: [], rms: [] };
+            continue;
+          }
+          const m = /^lavfi\.astats\.(\d+)\.(Peak_level|RMS_level)=(.*)$/.exec(line);
+          if (!m || !frame) continue;
+          const v = parseFloat(m[3]);
+          const db = Number.isFinite(v) ? Math.max(-120, v) : -120;   // "-inf" = silence
+          (m[2] === "Peak_level" ? frame.peak : frame.rms)[Number(m[1]) - 1] = db;
+        }
+        if (buf.length > 65536) buf = "";     // never let a malformed stream grow it
+      } catch (_) { buf = ""; }
+    });
+    meter.on("error", () => {});
+    proc.on("close", () => this.emit("audioLevel", null));
+    return proc;
   }
 
   /**

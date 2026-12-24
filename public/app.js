@@ -3272,6 +3272,21 @@ socket.on("cpuLoad", ({ percent }) => {
 // Emitted every ~60 s from the GStreamer drift check. Colour-coded by magnitude.
 // Positive = GStreamer clock running fast; negative = running slow.
 // Displayed as seconds-per-hour (ppm × 3600 / 1e6) for human-relatability.
+// ── Viewer window (public/viewer.html) ────────────────────────────────────────
+// One window per camera, reused if already open.
+document.getElementById("openViewerBtn")?.addEventListener("click", () => {
+  window.open(`/viewer.html?cam=${activeCamIndex}`, `dp-viewer-${activeCamIndex}`);
+});
+
+// ── Audio level meter (public/audio-meter.js) ─────────────────────────────────
+// Follows the selected camera tab.
+{
+  const meterRoot = document.getElementById("audioMeter");
+  if (meterRoot && window.DPAudioMeter) {
+    window.DPAudioMeter.mount(meterRoot, { socket, getCamera: () => activeCamIndex });
+  }
+}
+
 const streamDriftEl = document.getElementById("streamDrift");
 // Like the bitrate above, both cameras report drift into this one field, so
 // with two streams it flickered between their values. Keep them apart and show

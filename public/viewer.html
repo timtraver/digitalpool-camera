@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DuoCast Viewer</title>
+  <style>
+    :root { --accent: #12c7ff; --bar: rgba(6, 16, 27, 0.92); }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #000; color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { display: flex; flex-direction: column; }
+
+    header { display: flex; align-items: center; gap: 12px; padding: 8px 16px;
+      background: var(--bar); border-bottom: 1px solid rgba(18, 199, 255, 0.2); flex-wrap: wrap; }
+    .name { font-weight: 700; font-size: 15px; }
+    .badge { font-size: 12px; font-weight: 700; padding: 3px 8px; border-radius: 4px; letter-spacing: .02em; }
+    .badge.stream  { background: #dc2626; }
+    .badge.preview { background: #475569; }
+    .badge.off     { background: #1e293b; color: rgba(255,255,255,.6); }
+    .note { font-size: 12px; color: rgba(255, 255, 255, 0.55); }
+    .note button { margin-left: 6px; }
+    .stats { font-family: monospace; font-size: 12px; color: rgba(255, 255, 255, 0.55); }
+    .spacer { flex: 1; }
+    button { font: inherit; font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 6px;
+      color: rgba(255,255,255,.8); background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.18); cursor: pointer; }
+    button.selected { color: #06101b; background: var(--accent); border-color: var(--accent); }
+
+    main { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+    video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+    .waiting { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      font-size: 16px; color: rgba(255, 255, 255, 0.5); pointer-events: none; }
+
+    footer { padding: 10px 16px 12px; background: var(--bar); border-top: 1px solid rgba(18, 199, 255, 0.2); }
+
+    @media (max-width: 600px) {
+      header { padding: 8px; gap: 8px; }
+      footer { padding: 8px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <button id="back" title="Back to the admin page">← Admin</button>
+    <span class="name" id="name">DuoCast</span>
+    <span class="badge off" id="badge">CONNECTING</span>
+    <span class="note" id="note"></span>
+    <span class="spacer"></span>
+    <span class="stats" id="stats"></span>
+    <button data-cam="1">📷 Camera 1</button>
+    <button data-cam="2">📷 Camera 2</button>
+    <button id="fullscreen" title="Full screen (F)">⛶</button>
+  </header>
+  <main>
+    <video id="video" autoplay muted playsinline></video>
+    <div class="waiting" id="waiting">Connecting…</div>
+  </main>
+  <footer><div id="meter"></div></footer>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="audio-meter.js?v=1"></script>
+  <script>
+  // DuoCast viewer — the camera's stream as it goes out (1080p30, overlays
+  // drawn), large, with its audio level underneath, so a commentator can see
+  // the picture and that their voice is going out. Video only: the stream's
+  // audio is the commentator's own mic, and hearing it back delayed would
+  // only get in the way. Falls back to the preview when the camera is not
+  // streaming (see /api/viewer/source in server.js).
+  const socket = io();
+  const params = new URLSearchParams(location.search);
+  let camera = params.get("cam") === "2" ? 2 : 1;
+  let full = false;                // remote viewer asked for the full stream
+  let current = null;              // { path, kind } being played
+  let pc = null;
+  let retryTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+  const video = $("video");
+
+  DPAudioMeter.mount($("meter"), { socket, getCamera: () => camera, large: true });
+
+  function setWaiting(text) {
+    $("waiting").textContent = text || "";
+    $("waiting").style.display = text ? "flex" : "none";
+  }
+
+  function describe(src) {
+    const badge = $("badge"), note = $("note");
+    note.textContent = "";
+    if (src.kind === "stream") {
+      badge.className = "badge stream";
+      badge.textContent = "● LIVE STREAM";
+      note.textContent = "what is going out now";
+      return;
+    }
+    badge.className = "badge preview";
+    badge.textContent = "PREVIEW";
+    if (src.reason === "not-streaming") note.textContent = "camera is not streaming — showing the preview";
+    else if (src.reason === "codec") note.textContent = "this stream's format can't play in a browser — showing the preview";
+    else if (src.reason === "remote") {
+      note.textContent = "viewing remotely — preview saves the venue's upload";
+      const b = document.createElement("button");
+      b.textContent = "Watch full stream";
+      b.onclick = () => { full = true; refresh(true); };
+      note.appendChild(b);
+    }
+  }
+
+  function closePc() {
+    clearTimeout(retryTimer);
+    if (pc) { pc.close(); pc = null; }
+  }
+
+  async function play(path) {
+    closePc();
+    setWaiting("Connecting…");
+    const conn = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+    pc = conn;
+    conn.addTransceiver("video", { direction: "recvonly" });
+    conn.ontrack = (e) => { if (e.streams[0]) video.srcObject = e.streams[0]; };
+    conn.addEventListener("iceconnectionstatechange", () => {
+      if (conn !== pc) return;
+      if (conn.iceConnectionState === "failed" || conn.iceConnectionState === "disconnected") {
+        setWaiting("Reconnecting…");
+        retryTimer = setTimeout(() => refresh(true), 2000);
+      }
+    });
+    try {
+      await conn.setLocalDescription(await conn.createOffer());
+      await new Promise((resolve) => {
+        if (conn.iceGatheringState === "complete") return resolve();
+        const done = () => { if (conn.iceGatheringState === "complete") resolve(); };
+        conn.addEventListener("icegatheringstatechange", done);
+        setTimeout(resolve, 5000);
+      });
+      const answer = await new Promise((resolve) => {
+        socket.once("whep-answer", resolve);
+        socket.emit("whep-offer", { streamPath: path, sdp: conn.localDescription.sdp });
+      });
+      if (conn !== pc) return;
+      if (answer.error || !answer.status || answer.status >= 300) {
+        setWaiting("Waiting for the camera…");
+        retryTimer = setTimeout(() => refresh(true), 3000);
+        return;
+      }
+      await conn.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    } catch (err) {
+      console.error("viewer:", err);
+      if (conn === pc) retryTimer = setTimeout(() => refresh(true), 3000);
+    }
+  }
+
+  video.addEventListener("playing", () => setWaiting(""));
+
+  async function refresh(force = false) {
+    let src;
+    try {
+      const r = await fetch(`/api/viewer/source?cam=${camera}${full ? "&full=1" : ""}`);
+      if (r.status === 401 || r.redirected) { location.href = "/login"; return; }
+      src = await r.json();
+    } catch (_) { return; }
+    $("name").textContent = src.name;
+    document.title = `${src.name} — Viewer`;
+    describe(src);
+    if (force || !current || current.path !== src.path) {
+      current = src;
+      play(src.path);
+    }
+  }
+
+  // Measured, not configured: what actually reaches this screen.
+  let lastFrames = null;
+  setInterval(async () => {
+    if (!pc) { $("stats").textContent = ""; return; }
+    try {
+      const stats = await pc.getStats();
+      stats.forEach((r) => {
+        if (r.type === "inbound-rtp" && r.kind === "video") {
+          const fps = r.framesPerSecond ?? (lastFrames != null ? (r.framesDecoded - lastFrames) / 2 : null);
+          lastFrames = r.framesDecoded;
+          $("stats").textContent = video.videoWidth
+            ? `${video.videoWidth}×${video.videoHeight}${fps != null ? ` · ${Math.round(fps)} fps` : ""}` : "";
+        }
+      });
+    } catch (_) {}
+  }, 2000);
+
+  function selectCamera(n) {
+    camera = n;
+    full = false;
+    current = null;
+    history.replaceState(null, "", `?cam=${n}`);
+    document.querySelectorAll("[data-cam]").forEach((b) => b.classList.toggle("selected", +b.dataset.cam === n));
+    refresh(true);
+  }
+  document.querySelectorAll("[data-cam]").forEach((b) => b.addEventListener("click", () => selectCamera(+b.dataset.cam)));
+
+  function toggleFullscreen() {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen().catch(() => {});
+  }
+  $("fullscreen").addEventListener("click", toggleFullscreen);
+
+  // Back to the admin page. Opened from it (the ⛶ Viewer button), this window
+  // closes and the admin window comes forward; opened any other way, go there.
+  $("back").addEventListener("click", () => {
+    closePc();
+    if (window.opener && !window.opener.closed) {
+      try { window.opener.focus(); } catch (_) {}
+      window.close();
+    }
+    // Still here: no opener, or the browser refused to close the window.
+    setTimeout(() => { location.href = "/"; }, 150);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "f" || e.key === "F") toggleFullscreen(); });
+
+  // The camera starting or stopping its stream changes what to play.
+  setInterval(() => refresh(false), 5000);
+  socket.on("connect", () => { if (current) refresh(true); });
+
+  selectCamera(camera);
+  </script>
+</body>
+</html>
