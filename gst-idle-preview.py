@@ -89,9 +89,44 @@ def main():
     bus = pipeline.get_bus()
     bus.add_signal_watch()
 
+    # ── HDMI tap: open the valve while an HDMI port shows this camera ────────
+    # Same contract as gst-overlay-pipeline.py: hdmi-output.py creates
+    # <socket>.want; an error inside the tap closes it and never ends the preview.
+    hdmi_sink  = pipeline.get_by_name("hdmi_sink")
+    hdmi_valve = pipeline.get_by_name("hdmi_valve")
+    hdmi_dead  = [False]
+    if hdmi_sink is not None and hdmi_valve is not None:
+        hdmi_socket = hdmi_sink.get_property("socket-path")
+        try:
+            os.unlink(hdmi_socket)              # stale socket from a crashed run
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"⚠️  HDMI tap: could not remove stale socket: {exc}", file=sys.stderr)
+        hdmi_open = [False]
+
+        def hdmi_gate():
+            want = os.path.exists(hdmi_socket + ".want") and not hdmi_dead[0]
+            if want != hdmi_open[0]:
+                hdmi_open[0] = want
+                hdmi_valve.set_property("drop", not want)
+                print(f"🖥️  HDMI tap {'open' if want else 'closed'} ({hdmi_socket})", file=sys.stderr)
+            return True
+
+        hdmi_gate()
+        GLib.timeout_add_seconds(1, hdmi_gate)
+
     def on_message(_bus, msg):
         if msg.type == Gst.MessageType.ERROR:
             err, dbg = msg.parse_error()
+            src_name = msg.src.get_name() if msg.src else ""
+            if src_name.startswith("hdmi_"):
+                print(f"⚠️  HDMI tap failed ({src_name}: {err.message}) — tap closed, preview unaffected",
+                      file=sys.stderr)
+                hdmi_dead[0] = True
+                if hdmi_valve is not None:
+                    hdmi_valve.set_property("drop", True)
+                return True
             print(f"❌ GStreamer error: {err.message} ({dbg})", file=sys.stderr)
             loop.quit()
         elif msg.type == Gst.MessageType.EOS:

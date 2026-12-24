@@ -682,6 +682,7 @@ Requests may be sent while another is outstanding; responses can come back in an
 | `WIFI_NOT_FOUND`, `WIFI_AUTH_FAILED`, `WIFI_TIMEOUT`, `WIFI_FAILED` | WiFi connect outcomes |
 | ~~`SUBSCRIPTION_REQUIRED`~~ | **Removed 2026-11-11.** Registering a camera no longer depends on a plan, and nothing shown during registration mentions plans, pricing or Enterprise. A box talking to an older backend that still answers 402 reports `REGISTRATION_FAILED` with neutral wording rather than relaying the backend's "subscribe at…" sentence. **Since 2026-11-14 a subscription governs nothing at all** — see `ENFORCE_PACKAGES` in subscriptionManager.js. |
 | `REGISTRATION_FAILED` | Any other registration refusal. `message` carries the backend's text. |
+| `NO_HDMI_PORT` | `hdmi.set` named a port this box does not have (§6.19) |
 | `UP_TO_DATE`, `UPDATE_FAILED` | `update.start` outcomes (§6.18): nothing newer to install, or the download failed and the box will retry by itself |
 | `UNAVAILABLE` | Node isn't running. Sent by the daemon itself. |
 | `INTERNAL` | Bug. Details are in the journal. |
@@ -1540,6 +1541,49 @@ can do nothing that button cannot.
 **The pending flag** is kept in `.software-update.json` until an install succeeds or there is
 nothing to install, so a box that lost its network or was unplugged still updates later.
 
+### 6.19 `hdmi.*` — what the box's HDMI ports show
+
+**Built** 2026-12-23 on the box (85E4 verified with two monitors). The app half is not.
+
+A box can show a camera on each of its HDMI ports — the stream as it leaves the overlay
+stage, overlays drawn, before encoding — so a venue can put the table on a TV without a
+second device. While that camera is not streaming the port shows its idle preview (720p);
+with neither running (camera unplugged, or the second or two while a stream starts or
+stops) it shows a black "Camera N — no picture" slate. A port set to off gives the screen
+back to the box's text console. How it works on the box: `hdmiOutput.js`, `hdmi-output.py`.
+
+```
+hdmi.status {}
+  → { ports: [ { port: 1, connected: true,  camera: 1,    state: "live" },
+               { port: 2, connected: false, camera: null, state: "off"  } ] }
+
+hdmi.set { port: 1|2, camera: 1|2|null }
+  → the same shape as hdmi.status, after the change
+```
+
+| Field | Meaning |
+|---|---|
+| `port` | Physical HDMI port number. N97/N100 boxes have two. `ports: []` on a box with none |
+| `connected` | A monitor is plugged in and answering (EDID). Read from the kernel; live |
+| `camera` | What the port is set to show. `null` = off |
+| `state` | `off` · `no-monitor` (set to a camera, nothing plugged in) · `starting` · `live` (that camera's stream or preview is on screen) · `slate` (no picture from that camera yet) · `error` (the box is retrying by itself) |
+
+`hdmi.set` takes effect at once and never restarts a stream. It is saved, and survives a
+restart. Expect `state: "starting"` in its reply and `hdmi.state` events after: putting a
+picture on a monitor takes one to two seconds, and the monitor blanks while it switches.
+Setting both ports to the same camera is allowed.
+
+**`hdmi.state` event** — the full `hdmi.status` result, pushed to every connected phone on
+each change (a monitor plugged in, a port going live). Transitions only; nothing is sent
+while the ports hold still, so it costs no airtime in steady state.
+
+Errors: `BAD_REQUEST` (port not an integer, camera not 1/2/null), `NO_HDMI_PORT` (the box
+has no such port), `UNKNOWN_COMMAND` from a box built before this — check `info.commands`.
+
+**Authorization.** `hdmi.status` is `scopes: null` like `stream.status`: it says a monitor
+is plugged in and nothing about the account. `hdmi.set` is `scopes: GRANTED` — choosing what
+a venue's screens show is a change, not a read.
+
 ## 7. Authentication
 
 ### 7.1 Threat model
@@ -1604,6 +1648,8 @@ Node (`crypto.verify` with an Ed25519 key, built in, no dependency). Five failed
 | `register.start`, `register.venue` | ❌ | ✅ **only while unregistered** | ❌ (re-registering means deregistering in the web UI first) |
 | `web.link` | ❌ | ✅ **only right after this connection registered the box** | ✅ |
 | `device.reboot` | ❌ | ❌ | ✅ |
+| `hdmi.status` | ✅ | ✅ | ✅ |
+| `hdmi.set` | ❌ | ✅ **only while unregistered, or on the link that registered it** | ✅ |
 
 **Who gets which scope: decided on the box, not the backend (built 2026-12-09).** The
 backend has no record of which MAC is whose, so `issueDeviceGrant` (digitalpool-antd

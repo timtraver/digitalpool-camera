@@ -162,6 +162,9 @@ class BleBridge {
     this.overlaySet = deps.overlaySet || null;
     // §6.16
     this.streamDestinationSet = deps.streamDestinationSet || null;
+    // §6.19 — HDMI outputs (hdmiOutput.js)
+    this.hdmiStatus = deps.hdmiStatus || null;
+    this.hdmiSet = deps.hdmiSet || null;
     // §6.18 — installing the latest version after registering (softwareUpdate.js)
     this.updateStatus = deps.updateStatus || (() => null);
     this.updateStart = deps.updateStart || null;
@@ -237,6 +240,12 @@ class BleBridge {
 
       // §6.16. Changing where a camera streams is as privileged as starting it.
       "stream.destination.set": { scopes: GRANTED, handler: (a) => this.cmdStreamDestinationSet(a) },
+
+      // §6.19. Which camera each HDMI port shows. Reading is public like
+      // stream.status (it says a monitor is plugged in, nothing about the
+      // account); choosing what a venue's screens show is GRANTED.
+      "hdmi.status": { scopes: null,    handler: () => this.cmdHdmiStatus() },
+      "hdmi.set":    { scopes: GRANTED, handler: (a) => this.cmdHdmiSet(a) },
 
       // §6.18. After registering, `info.update` says whether a newer version is
       // waiting. The app tells the person the box is restarting to update, then
@@ -1169,6 +1178,36 @@ class BleBridge {
   cmdOverlaySet(args)  { return this._camera(this.overlaySet, "set an overlay", args); }
   cmdStreamDestinationSet(args) {
     return this._camera(this.streamDestinationSet, "change where a camera streams", args);
+  }
+
+  // ── §6.19 hdmi.* ─────────────────────────────────────────────────────────
+
+  /** Every HDMI port on the box, monitor or not. `ports: []` on a box without. */
+  async cmdHdmiStatus() {
+    if (!this.hdmiStatus) {
+      throw new BleError("UNKNOWN_COMMAND", "This camera's firmware has no HDMI output");
+    }
+    return this.hdmiStatus();
+  }
+
+  /** `{ port, camera: 1|2|null }` — null turns the port off (console back). */
+  async cmdHdmiSet(args) {
+    if (!this.hdmiSet) {
+      throw new BleError("UNKNOWN_COMMAND", "This camera's firmware has no HDMI output");
+    }
+    const port = args && args.port;
+    const camera = args ? args.camera : undefined;
+    if (!Number.isInteger(port) || port < 1) {
+      throw new BleError("BAD_REQUEST", "port must be an HDMI port number (1 or 2)");
+    }
+    if (camera !== null && camera !== 1 && camera !== 2) {
+      throw new BleError("BAD_REQUEST", "camera must be 1, 2 or null (off)");
+    }
+    try {
+      return await this.hdmiSet(port, camera);
+    } catch (err) {
+      throw new BleError(err.bleCode || "INTERNAL", err.message || "That did not work");
+    }
   }
 
   async cmdWebLink() {

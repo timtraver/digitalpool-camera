@@ -6,6 +6,7 @@ const fs = require("fs");
 const path = require("path");
 const tsTimestamps = require("./tsTimestamps");
 const audioFilter = require("./audioFilter");
+const { hdmiTapSocket } = require("./hdmiOutput");
 
 // ── Stream keys ──────────────────────────────────────────────────────────────
 /**
@@ -837,6 +838,9 @@ class StreamController extends EventEmitter {
             DP_AUDIO_FILTER_STRENGTH: String(
               this.streamConfig.audioFilterStrength == null ? 1 : this.streamConfig.audioFilterStrength
             ),
+            // Raw composited frames for the HDMI ports (hdmi-output.py). The
+            // branch stays shut until an HDMI port is set to this camera.
+            HDMI_TAP_SOCKET: hdmiTapSocket(this.streamId),
           },
         };
 

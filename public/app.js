@@ -560,6 +560,104 @@ document.querySelectorAll(".camera-tab").forEach((tab) => {
   tab.addEventListener("click", () => switchCamera(parseInt(tab.dataset.cam)));
 });
 
+// ── HDMI output tabs ──────────────────────────────────────────────────────────
+// Each HDMI port can show one camera's stream (overlays drawn, before encoding).
+// State comes from GET /api/hdmi and the "hdmiStatus" socket event; changes go
+// to POST /api/hdmi. See hdmiOutput.js.
+(function initHdmiTabs() {
+  const tabs  = document.getElementById("hdmiTabs");
+  const panel = document.getElementById("hdmiPanel");
+  if (!tabs || !panel) return;
+  let status = null;
+  let openPort = null;
+
+  const portInfo = (n) => (status && status.ports || []).find((p) => p.port === n);
+  const STATE_TEXT = {
+    off:          () => "Off — the box's console is shown.",
+    "no-monitor": () => "No monitor plugged into this port.",
+    starting:     (p) => `Starting Camera ${p.source}…`,
+    live:         (p) => `🟢 Showing Camera ${p.source}.`,
+    slate:        (p) => `🟠 No picture from Camera ${p.source} (unplugged, or switching between preview and stream) — showing a holding slate.`,
+    error:        (p) => `🔴 ${p.detail || "HDMI output failed"} — retrying.`,
+  };
+
+  function render() {
+    const ports = (status && status.ports) || [];
+    tabs.style.display = status && status.available ? "flex" : "none";
+    for (const n of [1, 2]) {
+      const tab = document.getElementById(`hdmiTab${n}`);
+      const p = portInfo(n);
+      if (!tab) continue;
+      tab.style.display = p ? "flex" : "none";
+      if (!p) continue;
+      tab.classList.toggle("open", openPort === n);
+      tab.classList.toggle("no-monitor", !p.connected);
+      document.getElementById(`hdmiTabSource${n}`).textContent = p.source === "off" ? "" : `· Cam ${p.source}`;
+      const dot = document.getElementById(`hdmiTabStatus${n}`);
+      dot.classList.toggle("live", p.state === "live");
+      dot.classList.toggle("waiting", p.state === "slate" || p.state === "starting");
+      dot.classList.toggle("error", p.state === "error");
+    }
+    const p = openPort && portInfo(openPort);
+    panel.style.display = p ? "block" : "none";
+    if (!p) return;
+    document.getElementById("hdmiPanelTitle").textContent = `HDMI ${p.port}`;
+    document.getElementById("hdmiPanelMonitor").textContent = p.connected
+      ? `Monitor connected${p.size ? ` · ${p.size}` : ""}`
+      : "No monitor detected";
+    panel.querySelectorAll("[data-source]").forEach((b) => {
+      b.classList.toggle("selected", b.dataset.source === p.source);
+    });
+    document.getElementById("hdmiPanelState").textContent = (STATE_TEXT[p.state] || (() => p.state))(p);
+  }
+
+  async function refresh() {
+    try {
+      const r = await fetch("/api/hdmi");
+      if (r.ok) { status = await r.json(); render(); }
+    } catch (_) { /* offline — the socket event will catch us up */ }
+  }
+
+  tabs.querySelectorAll(".hdmi-tab").forEach((tab) => {
+    tab.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const n = parseInt(tab.dataset.hdmi, 10);
+      openPort = openPort === n ? null : n;
+      render();
+    });
+  });
+
+  panel.addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", () => { if (openPort) { openPort = null; render(); } });
+
+  panel.querySelectorAll("[data-source]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!openPort) return;
+      const buttons = panel.querySelectorAll("[data-source]");
+      buttons.forEach((b) => (b.disabled = true));
+      try {
+        const r = await fetch("/api/hdmi", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ port: openPort, source: btn.dataset.source }),
+        });
+        const data = await r.json();
+        if (!data.success) throw new Error(data.error || "failed");
+        status = data;
+      } catch (err) {
+        document.getElementById("hdmiPanelState").textContent = `🔴 ${err.message}`;
+      } finally {
+        buttons.forEach((b) => (b.disabled = false));
+        render();
+      }
+    });
+  });
+
+  socket.on("hdmiStatus", (st) => { status = st; render(); });
+  socket.on("connect", refresh);
+  refresh();
+})();
+
 // Update live-stream dot in tab when stream status changes for that camera
 function updateCameraTabStatus(camIdx, isLive) {
   const dot = document.getElementById(`camTabStatus${camIdx}`);

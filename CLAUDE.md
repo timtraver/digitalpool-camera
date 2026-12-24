@@ -85,6 +85,14 @@ backend keeps the last report per box in RTDB `duocastBoxes/health/<mac>`, and
 stop. The server sets the interval (`interval_s` in its answer); a 4xx (an older backend
 or an unknown MAC) backs the box off to hourly.
 
+**`hdmiOutput.js` + `hdmi-output.py`** — HDMI out (2026-12-23). Each HDMI port can show one
+camera's frames as they leave the overlay stage (stream running) or its idle preview (not).
+Both pipelines publish a fixed NV12 1080p `shmsink` tap per camera behind a valve that opens
+only while `<socket>.want` exists. One Python daemon owns the DRM card and drives both ports
+with `kmssink`; it runs only while a port is set to a camera and restores the console on exit.
+Set from the web UI's HDMI tabs (`/api/hdmi`) or over BLE (`hdmi.*`, BLUETOOTH_ONBOARDING.md
+§6.19). The KMS details (shared fd, CRTC choice, why not unixfdsink) are in the daemon's comments.
+
 **`authManager.js`** — bcrypt users persisted to `users.json`; guards `requireAuth`/`requireAdmin`.
 
 **`subscriptionManager.js`** — **nothing is gated on a subscription** (changed

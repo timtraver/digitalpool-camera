@@ -1114,6 +1114,46 @@ def main():
     preview_kbps = int(os.environ.get('PREVIEW_BITRATE_KBPS', '2000'))
     preview_gop  = max(10, preview_fps * 3)  # keyframe ~every 3s
 
+    # ── HDMI tap (raw frames for hdmi-output.py) ─────────────────────────────
+    # A third branch off tee t publishes the composited frames — overlays drawn,
+    # not yet encoded — over shared memory, so hdmi-output.py can put them on a
+    # physical HDMI port.  It is a separate process because only one process may
+    # drive the display (DRM master is exclusive): two camera pipelines each
+    # running their own kmssink fail with EACCES on drmModeSetPlane.
+    #
+    # shmsink, not unixfdsink: on GStreamer 1.24.2 unixfdsink refuses any buffer
+    # that is not already fd-backed ("Expecting buffers with FD memories") and
+    # does not copy.  Behind a tee upstream allocates plain system memory, so
+    # the sink returns a flow error — and the tee hands that error to the source,
+    # which took the whole stream down on 85E4 the moment an HDMI port opened.
+    # shmsink always copies (one 3 MB memcpy per 1080p frame) and cannot fail
+    # that way.  It carries no caps, so the branch emits a FIXED format the
+    # reader knows in advance: NV12 1920x1080, letterboxed if the aspect differs
+    # (the tee is already 1080p NV12 whenever an overlay is on).
+    #
+    # The valve keeps the branch shut unless hdmi-output.py has a port showing
+    # this camera (it creates <socket>.want), so a box with no monitor pays
+    # nothing.  The queue is leaky: a stalled reader drops frames here, never at
+    # the encoder.  Enabled only when streamController sets HDMI_TAP_SOCKET.
+    hdmi_tap_socket = os.environ.get('HDMI_TAP_SOCKET', '')
+    hdmi_tap_str = ''
+    if hdmi_tap_socket:
+        try:
+            os.unlink(hdmi_tap_socket)          # stale socket from a crashed run
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f"⚠️  HDMI tap: could not remove stale socket: {e}", file=sys.stderr)
+        hdmi_tap_str = (
+            f' t. ! queue name=hdmi_q max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream '
+            f'! valve name=hdmi_valve drop=true '
+            f'! videoconvert name=hdmi_convert ! videoscale name=hdmi_scale '
+            f'! video/x-raw,format=NV12,width=1920,height=1080,pixel-aspect-ratio=1/1 '
+            # 6 frames of 1080p NV12 (3.1 MB each)
+            f'! shmsink name=hdmi_sink socket-path={hdmi_tap_socket} shm-size=20000000 '
+            f'wait-for-connection=false sync=false async=false'
+        )
+
     # Main-stream keyframe (IDR) interval — derived from the actual framerate.
     #
     # This was previously hard-coded to 15 frames (mpp: gop=5), a value chosen back
@@ -1296,6 +1336,7 @@ def main():
         f'! queue max-size-buffers=0 max-size-time=500000000 max-size-bytes=0 leaky=downstream '
         f'! flvmux streamable=true '
         f'! rtmpsink location={preview_rtmp_url} sync=false async=false'
+        + hdmi_tap_str
     )
 
     print(f"\nPipeline: {pipeline_str}\n", file=sys.stderr)
@@ -2236,6 +2277,7 @@ def main():
     bus.add_signal_watch()
 
     loop = GLib.MainLoop()
+    _hdmi_dead = [False]          # set when the HDMI tap failed; keeps the gate shut
 
     def on_message(bus, message):
         t = message.type
@@ -2244,6 +2286,19 @@ def main():
             loop.quit()
         elif t == Gst.MessageType.ERROR:
             err, debug = message.parse_error()
+            # The HDMI tap must never take the stream down.  shmsink posts an
+            # error from its control thread when a reader misbehaves (e.g. one
+            # that connects and drops before the handshake), after which it
+            # serves no more readers — shut the tap and keep streaming.
+            src_name = message.src.get_name() if message.src else ''
+            if src_name.startswith('hdmi_'):
+                print(f"⚠️  HDMI tap failed ({src_name}: {err.message}) — tap closed, "
+                      f"stream unaffected; HDMI returns on the next stream restart", file=sys.stderr)
+                _v = pipeline.get_by_name('hdmi_valve')
+                if _v is not None:
+                    _v.set_property('drop', True)
+                _hdmi_dead[0] = True
+                return
             print(f"❌ GStreamer error: {err.message}", file=sys.stderr)
             if debug:
                 print(f"   Debug: {debug}", file=sys.stderr)
@@ -2372,6 +2427,27 @@ def main():
             print(f"🎛️  Preview gating enabled (path='{preview_path_name}', keepalive={PREVIEW_KEEPALIVE_SEC}s, poll={PREVIEW_POLL_SEC}s)", file=sys.stderr)
         else:
             print("⚠️  Preview gating: 'preview_q' element not found — preview runs at full rate", file=sys.stderr)
+
+    # ── HDMI tap gate ─────────────────────────────────────────────────────
+    # Opens the valve while hdmi-output.py wants this camera (<socket>.want
+    # exists).  Polled once a second on the main loop — no per-frame Python.
+    if hdmi_tap_str:
+        _hdmi_valve = pipeline.get_by_name("hdmi_valve")
+        _hdmi_want  = hdmi_tap_socket + '.want'
+        _hdmi_open  = [False]
+
+        def _hdmi_gate():
+            want = os.path.exists(_hdmi_want) and not _hdmi_dead[0]
+            if want != _hdmi_open[0]:
+                _hdmi_open[0] = want
+                _hdmi_valve.set_property("drop", not want)
+                print(f"🖥️  HDMI tap {'open' if want else 'closed'} ({hdmi_tap_socket})", file=sys.stderr)
+            return True
+
+        if _hdmi_valve is not None:
+            _hdmi_gate()
+            GLib.timeout_add_seconds(1, _hdmi_gate)
+            print(f"🖥️  HDMI tap ready on {hdmi_tap_socket}", file=sys.stderr)
 
     # ── Periodic drift monitor ────────────────────────────────────────────
     # Every 60 s, logs THREE independent drift measurements:

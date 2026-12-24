@@ -29,6 +29,11 @@ const { callDigitalPoolFunction } = require("./digitalpoolApi");
 const subscriptionManager = require("./subscriptionManager");
 const { SoftwareUpdater, install: installSoftware } = require("./softwareUpdate");
 const { BoxHeartbeat } = require("./boxHeartbeat");
+const { HdmiOutput, hdmiTapSocket } = require("./hdmiOutput");
+
+// HDMI ports → cameras: each port can show one camera's composited frames
+// (overlays drawn, before encoding). See hdmiOutput.js / hdmi-output.py.
+const hdmiOutput = new HdmiOutput();
 
 // Local match recording, armed by a remote RTSP reader (i.e. Wowza pulling).
 // Paths match streamController.js:67 — camera 1 publishes to `live`, camera 2
@@ -479,6 +484,8 @@ if ((process.env.ONBOARDING_MODE || "auto") !== "hotspot") {
     cameraHomeSave:      (camIdx) => bleCameraHomeSave(camIdx),
     overlayList:         (camIdx, args) => bleOverlayList(camIdx, args),
     overlaySet:          (camIdx, args) => bleOverlaySet(camIdx, args),
+    hdmiStatus:          () => bleHdmiStatus(),
+    hdmiSet:             (port, camera) => bleHdmiSet(port, camera),
     updateStatus:        () => softwareUpdater.status(),
     updateStart:         () => softwareUpdater.startNow("asked for over Bluetooth"),
     onPhonesChanged:     () => softwareUpdater.noteBluetooth(),
@@ -684,6 +691,32 @@ streamController2.on("bitrate", (mbps) => {
 streamController2.on("drift", (ppm) => {
   io.emit("streamDrift", { ppm, cameraIndex: 2 });
 });
+
+// ── HDMI outputs, for the app over BLE ───────────────────────────────────────
+// BLUETOOTH_ONBOARDING.md §6.19. The app's shape is camera: 1|2|null rather
+// than the web UI's "off"/"1"/"2", and leaves out what only the web panel
+// draws (connector name, resolution) — every byte is airtime on this link.
+function bleHdmiStatus() {
+  const st = hdmiOutput.getStatus();
+  return {
+    ports: st.ports.map((p) => ({
+      port: p.port,
+      connected: p.connected,
+      camera: p.source === "off" ? null : Number(p.source),
+      state: p.state,            // off | no-monitor | starting | slate | live | error
+    })),
+  };
+}
+
+function bleHdmiSet(port, camera) {
+  if (!hdmiOutput.getStatus().ports.some((p) => p.port === port)) {
+    const err = new Error(`This camera has no HDMI port ${port}`);
+    err.bleCode = "NO_HDMI_PORT";
+    throw err;
+  }
+  hdmiOutput.setPort(port, camera === null ? "off" : String(camera));
+  return bleHdmiStatus();
+}
 
 // ── Live stream state, for the app over BLE ──────────────────────────────────
 // BLUETOOTH_ONBOARDING.md §6.12. The pipeline already announces everything the
@@ -6523,6 +6556,22 @@ app.post("/api/stream/unban", requireAdmin, express.json(), async (req, res) => 
 // and download take requireAuth. Anything that changes retention or destroys a
 // file takes requireAdmin.
 
+// ── HDMI output ───────────────────────────────────────────────────────────────
+// GET: ports with monitor + source + state. POST {port, source}: source is
+// "off", "1" or "2". Changes are live — no stream restart.
+app.get("/api/hdmi", requireAuth, (req, res) => {
+  res.json({ success: true, ...hdmiOutput.getStatus() });
+});
+
+app.post("/api/hdmi", requireAuth, express.json(), (req, res) => {
+  try {
+    const { port, source } = req.body || {};
+    res.json({ success: true, ...hdmiOutput.setPort(port, source) });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
 app.get("/api/recordings", requireAuth, async (req, res) => {
   try {
     // Report what this caller may do rather than leaving the UI to infer it
@@ -7439,7 +7488,14 @@ function buildIdlePreviewGstArgs(camIdx = 1) {
     ? ["videoconvert", "!", "video/x-raw,format=NV12", "!", "mpph264enc", "bps=2000000", "header-mode=each-idr", "gop=15", "!"]
     : ["videoconvert", "!", "video/x-raw,format=I420", "!", "x264enc", "bitrate=2000", "speed-preset=ultrafast", "tune=zerolatency", "key-int-max=15", "!"];
 
+  // Tee before the encoder: the second branch (appended below) feeds the HDMI
+  // ports while this camera is not streaming — same tap, same socket and same
+  // fixed NV12 1080p format as gst-overlay-pipeline.py's, so hdmi-output.py
+  // cannot tell the two apart. The stream and the idle preview never run at once.
   gstArgs.push(
+    "tee", "name=t",
+    "!", "queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream",
+    "!",
     ...idleEncArgs,
     "h264parse", "config-interval=-1",
     "!",
@@ -7450,6 +7506,17 @@ function buildIdlePreviewGstArgs(camIdx = 1) {
     "flvmux", "streamable=true",
     "!",
     "rtmpsink", `location=rtmp://localhost:1935${getSC(camIdx).previewPath}`, "sync=false", "async=false",
+  );
+
+  // HDMI tap — shut by its valve until an HDMI port shows this camera
+  // (gst-idle-preview.py opens it; see "HDMI tap" in gst-overlay-pipeline.py).
+  gstArgs.push(
+    "t.", "!", "queue", "name=hdmi_q", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream",
+    "!", "valve", "name=hdmi_valve", "drop=true",
+    "!", "videoconvert", "name=hdmi_convert", "!", "videoscale", "name=hdmi_scale",
+    "!", "video/x-raw,format=NV12,width=1920,height=1080,pixel-aspect-ratio=1/1",
+    "!", "shmsink", "name=hdmi_sink", `socket-path=${hdmiTapSocket(camIdx)}`, "shm-size=20000000",
+    "wait-for-connection=false", "sync=false", "async=false",
   );
 
   // NDI sources carry an audio pad that this video-only preview never links.
@@ -8359,6 +8426,14 @@ server.listen(PORT, async () => {
   //
   // Relay state to every connected client so the card reflects a recording that
   // started because Wowza connected, not because someone pressed a button here.
+  hdmiOutput.on("status", (st) => {
+    io.emit("hdmiStatus", st);
+    // Same change to every connected phone (§6.19). Transitions only — the
+    // manager emits nothing while a port's state holds still.
+    if (bleBridge) bleBridge.broadcast("hdmi.state", bleHdmiStatus());
+  });
+  hdmiOutput.start();
+
   recordingManager.on("state",   (st)  => io.emit("recordingState", st));
   recordingManager.on("started", (rec) => io.emit("recordingStarted", rec));
   recordingManager.on("stopped", (rec) => {
@@ -9336,6 +9411,9 @@ async function _gracefulShutdown() {
       try { proc.kill("SIGKILL"); }               catch (_) {}  // direct
     }
   }
+
+  // HDMI output daemon: SIGTERM makes it let go of the display.
+  hdmiOutput.stop();
 
   // ── Step 2: finalize recordings + stop Puppeteer (concurrent, 3 s budget) ──
   // These are independent, and the two must share one budget rather than take

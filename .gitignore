@@ -159,3 +159,4 @@ vendor/obsbot-sdk/bin/
 
 # Software update pending after registration (softwareUpdate.js) — runtime state
 .software-update.json
+hdmi-config.json

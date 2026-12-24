@@ -2791,3 +2791,106 @@ footer {
 @keyframes restream-spin {
   to { transform: rotate(360deg); }
 }
+
+/* ── HDMI output tabs (right end of the camera tab bar) ──────────────────── */
+.hdmi-tabs {
+  position: relative;
+  display: flex;
+  margin-left: auto;
+}
+
+.hdmi-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.5);
+  background: transparent;
+  border: none;
+  border-bottom: 3px solid transparent;
+  cursor: pointer;
+  margin-bottom: -2px;
+  transition: color 0.2s, border-color 0.2s, background 0.2s;
+}
+
+.hdmi-tab:hover {
+  color: rgba(255, 255, 255, 0.85);
+  background: rgba(18, 199, 255, 0.06);
+}
+
+.hdmi-tab.open {
+  color: #12c7ff;
+  border-bottom-color: #12c7ff;
+  background: rgba(18, 199, 255, 0.08);
+}
+
+.hdmi-tab.no-monitor { opacity: 0.55; }
+
+.hdmi-tab-source {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.camera-tab-status.waiting {
+  background: #f59e0b;
+  box-shadow: 0 0 5px rgba(245, 158, 11, 0.7);
+}
+
+.camera-tab-status.error { background: #ef4444; }
+
+.hdmi-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 500;
+  width: 290px;
+  max-width: calc(100vw - 32px);
+  padding: 14px;
+  background: #0b1a2a;
+  border: 1px solid rgba(18, 199, 255, 0.3);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 13px;
+}
+
+.hdmi-panel-title { font-weight: 700; font-size: 14px; color: #fff; }
+
+.hdmi-panel-monitor { margin: 4px 0 12px; font-size: 12px; color: rgba(255, 255, 255, 0.55); }
+
+.hdmi-panel-sources { display: flex; gap: 6px; }
+
+.hdmi-panel-sources button {
+  flex: 1;
+  padding: 8px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.hdmi-panel-sources button.selected {
+  color: #06101b;
+  background: #12c7ff;
+  border-color: #12c7ff;
+}
+
+.hdmi-panel-sources button:disabled { opacity: 0.5; cursor: wait; }
+
+.hdmi-panel-state { margin-top: 12px; min-height: 18px; }
+
+.hdmi-panel-note {
+  margin-top: 10px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.4);
+}
+
+/* Four tabs don't fit a phone: let the HDMI pair wrap to the right of a 2nd row. */
+.camera-tab-bar { flex-wrap: wrap; }
