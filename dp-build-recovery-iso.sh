@@ -214,7 +214,10 @@ STOCK_EOF
     info "Boot entry: linux ${KPATH} ${KARGS}"
 
     GRUBCFG="$WORK/grub.cfg"
-    cp "$STOCK" "$GRUBCFG"
+    # cat, not cp: files extracted from an ISO are read-only (0444) and cp keeps
+    # that, so the append below failed with "Permission denied" and every ISO
+    # until 2026-12-24 shipped Ubuntu's stock menu — no countdown, no dp entries.
+    cat "$STOCK" > "$GRUBCFG" || fatal "could not stage the boot menu"
     # file:// (not a bare path) because cloud-init deprecated schemeless NoCloud
     # seeds; `\;` because an unescaped semicolon ends a GRUB command.
     #
@@ -244,6 +247,8 @@ set default="dp-auto"
 set timeout=15
 set timeout_style=menu
 GRUB_EOF
+    # Fail here, before the 10 GB copy, rather than ship a stock menu again.
+    grep -q 'dp-auto' "$GRUBCFG" || fatal "could not write the DigitalPool entries into the boot menu"
     GRUB_MAP=(-map "$GRUBCFG" /boot/grub/grub.cfg)
 else
     warn "not x86_64 — building a manual-only recovery ISO (no automatic entry)"
@@ -281,9 +286,8 @@ if $AUTO_INSTALL; then
     if grep -q 'dp-auto' "$CHK/grub.cfg" 2>/dev/null; then
         info "Boot menu carries the automatic entry (15s countdown)"
     else
-        warn "the ISO's /boot/grub/grub.cfg was NOT replaced — the menu will look stock."
-        warn "Harmless: the install still runs unattended from autoinstall.yaml, just on"
-        warn "Ubuntu's own 30s timeout and without the dp.disk= / dp.manual overrides."
+        rm -f "$OUT"
+        fatal "the ISO's /boot/grub/grub.cfg was NOT replaced — it would boot Ubuntu's stock menu (no countdown, no dp entries)"
     fi
 fi
 
