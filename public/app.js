@@ -4711,7 +4711,7 @@ async function loadStreamConfig() {
       // Best-effort for the moment before applyBitrateOptions() rebuilds the menu;
       // _pendingBitrate is what actually survives, since 30/40 Mbps only exist as
       // options once a high-throughput resolution/framerate is selected.
-      _pendingBitrate = data.config.bitrate || 5000000;
+      _pendingBitrate = data.config.bitrate || 2000000;
       streamBitrate.value = String(_pendingBitrate);
       // Stash the saved framerate/resolution so loadCameraCapabilities() honors
       // them when it rebuilds the menus from the camera's real capabilities —
@@ -4994,7 +4994,7 @@ function applyBitrateOptions() {
 
   let desired = _pendingBitrate != null ? _pendingBitrate : parseInt(streamBitrate.value, 10);
   _pendingBitrate = null;
-  if (!Number.isFinite(desired)) desired = 5000000;
+  if (!Number.isFinite(desired)) desired = 2000000;
 
   // Clamp when the high options are withdrawn — e.g. dropping from 4K60 back to
   // 1080p30 with 40 Mbps selected. rebuildCustomDropdown falls back to items[0]

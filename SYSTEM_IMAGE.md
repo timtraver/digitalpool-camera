@@ -283,10 +283,17 @@ on sight. `50-cloud-init.yaml` is kept: that is the base ethernet config, and on
 these boxes the wired NIC is `unmanaged` by NetworkManager, so excluding NM
 profiles costs the clone nothing on a cable.
 
+Also never captured: the master's paired Bluetooth phones (`/var/lib/bluetooth`),
+shell/editor history, and hand-made backups in `~dp` (`stray-*`, `code-backup-*`,
+`deploy-backup-*`, `backup-*`, `pre-update-*`, `.env.pre-*`) — those hold the
+master's `users.json`/`remote.json`/`.env`, which `dp-firstboot.sh` never looks
+for outside the app directory. A backup made under any other name *is* captured,
+so check `ls ~` on the master before capturing.
+
 **Reset per unit** (see `dp-firstboot.sh`): machine-id, SSH host keys, hostname,
 NetBird peer, WiFi profiles (hotspot + saved networks), `SESSION_SECRET`, and all
 app state (`users.json`, `camera-config*`, `stream-config*`, `remote.json`,
-`banned-ips.json`, `table-names.json`, …), Ethernet back to DHCP.
+`banned-ips.json`, `table-names.json`, `hdmi-config.json`, …), Ethernet back to DHCP.
 
 `branding.json` and `recording-config.json` are deliberately **kept**: the first
 is set by dpadmin for the whole fleet, the second is a device default the image

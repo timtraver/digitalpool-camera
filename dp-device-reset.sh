@@ -131,6 +131,7 @@ APP_STATE_FILES=(
     "viewer-connections.json"
     "subscription.json"
     "table-names.json"      # which table each camera covers at the OLD venue
+    "hdmi-config.json"      # which camera each HDMI port showed at the OLD venue
 )
 for f in "${APP_STATE_FILES[@]}"; do
     fp="${APP_DIR}/${f}"

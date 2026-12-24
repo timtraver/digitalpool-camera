@@ -212,6 +212,15 @@ sync
 # Carried over, every new unit's first boot would report the master's mid-capture
 # heartbeat as a boot that ended without a clean shutdown. Left out, the first boot
 # logs "no heartbeat from a previous run" and the service recreates the directory.
+#
+# The master's working leftovers stay out too (2026-12-24). Hand-made backups in
+# ~dp from past updates (stray-pre-ble/, code-backup-*.tgz, pre-update-*/,
+# .env.pre-*) hold the master's users.json, remote.json and .env — its admin
+# password hash and registration would otherwise ship on every unit, where
+# dp-firstboot.sh never looks. Shell/editor history can hold pasted secrets.
+# /var/lib/bluetooth holds the master's paired phones and their link keys;
+# bluetoothd starts empty without them. All patterns begin with a fixed prefix,
+# so the wildcard cannot reach into the app tree.
 log "Streaming root filesystem (this is the long part)…"
 exec tar --numeric-owner --xattrs --acls -p -S --one-file-system \
     --warning=no-file-changed --ignore-failed-read \
@@ -230,5 +239,18 @@ exec tar --numeric-owner --xattrs --acls -p -S --one-file-system \
     --exclude='./etc/NetworkManager/system-connections/*' \
     --exclude='./var/lib/NetworkManager/*' \
     --exclude='./var/lib/dp-oc-watchdog/*' \
+    --exclude='./var/lib/bluetooth/*' \
+    --exclude='./home/dp/stray-*' \
+    --exclude='./home/dp/code-backup-*' \
+    --exclude='./home/dp/deploy-backup-*' \
+    --exclude='./home/dp/backup-*' \
+    --exclude='./home/dp/pre-update-*' \
+    --exclude='./home/dp/hdmi-test' \
+    --exclude='./home/dp/digitalpool-camera/.env.pre-*' \
+    --exclude='./home/dp/.bash_history' \
+    --exclude='./home/dp/.lesshst' \
+    --exclude='./home/dp/.viminfo' \
+    --exclude='./root/.bash_history' \
+    --exclude='./root/.viminfo' \
     -I 'zstd -T0 -3' \
     -C / -cf - .

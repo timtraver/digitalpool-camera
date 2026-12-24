@@ -125,6 +125,8 @@ APP_STATE_FILES=(
     "viewer-connections.json"
     "subscription.json"
     "table-names.json"      # which table each camera covers AT THE MASTER'S venue
+    "hdmi-config.json"      # which camera each HDMI port shows — back to off
+    ".software-update.json" # the master's pending-update bookkeeping
 )
 for f in "${APP_STATE_FILES[@]}"; do
     rm -f "${APP_DIR}/${f}" && echo "  removed ${f}" || true

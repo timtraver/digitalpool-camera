@@ -159,7 +159,7 @@ class StreamController extends EventEmitter {
       width: 1920,
       height: 1080,
       framerate: 30,
-      bitrate: 5000000, // 5 Mbps
+      bitrate: 2000000, // 2 Mbps — the fleet default (2026-12-24): delivery is a pull over the venue's uplink
       encoder: "mpph264enc", // Rockchip MPP hardware encoder (Orange Pi 5 / RK3588)
       codec: "h264", // 'h264' or 'h265' — h265 not supported with RTMP
       // Keyframe (IDR) interval in SECONDS — converted to a frame count against the
