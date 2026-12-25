@@ -566,12 +566,12 @@ def main():
     text_overlay = ""
     if overlay_text:
         t_valign, t_halign = parse_position(title_position)
-        text_overlay = f'! textoverlay text="{overlay_text}" valignment={t_valign} halignment={t_halign} font-desc="Sans Bold {font_size}" color={overlay_color} xpad=20 ypad=20 {title_shaded_bg}'
+        text_overlay = f'! textoverlay text="{overlay_text}" valignment={t_valign} halignment={t_halign} font-desc="Sans Bold {font_size}" color={overlay_color} xpad=20 ypad=10 {title_shaded_bg}'
 
     timestamp_overlay = ""
     if show_timestamp == "true":
         ts_valign, ts_halign = parse_position(timestamp_position)
-        timestamp_overlay = f'! clockoverlay valignment={ts_valign} halignment={ts_halign} font-desc="Sans Bold {ts_font_size}" color={ts_color} time-format="{timestamp_format}" xpad=20 ypad=20 {ts_shaded_bg}'
+        timestamp_overlay = f'! clockoverlay valignment={ts_valign} halignment={ts_halign} font-desc="Sans Bold {ts_font_size}" color={ts_color} time-format="{timestamp_format}" xpad=20 ypad=10 {ts_shaded_bg}'
 
     # Detect RTSP audio passthrough sentinel set by streamController.js.
     # When input_type is "rtsp" and audioEnabled is true, Node.js passes "rtsp"

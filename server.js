@@ -7577,7 +7577,7 @@ function buildIdlePreviewGstArgs(camIdx = 1) {
       if (titleBg !== "transparent") {
         textArgs.push("shaded-background=true");
       }
-      textArgs.push("xpad=20", "ypad=20", "!");
+      textArgs.push("xpad=20", "ypad=10", "!");
       gstArgs.push(...textArgs);
     }
 
@@ -7602,7 +7602,7 @@ function buildIdlePreviewGstArgs(camIdx = 1) {
       if (tsBg !== "transparent") {
         timestampArgs.push("shaded-background=true");
       }
-      timestampArgs.push("xpad=20", "ypad=20", "!");
+      timestampArgs.push("xpad=20", "ypad=10", "!");
       gstArgs.push(...timestampArgs);
     }
 

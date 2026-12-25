@@ -2572,7 +2572,7 @@ class StreamController extends EventEmitter {
           timestampArgs.push("shaded-background=true");
         }
 
-        timestampArgs.push("xpad=20", "ypad=20", "!");
+        timestampArgs.push("xpad=20", "ypad=10", "!");
         pipeline.push(...timestampArgs);
       }
 
@@ -2610,7 +2610,7 @@ class StreamController extends EventEmitter {
           textArgs.push("shaded-background=true");
         }
 
-        textArgs.push("xpad=20", "ypad=20", "!");
+        textArgs.push("xpad=20", "ypad=10", "!");
         pipeline.push(...textArgs);
       }
 
