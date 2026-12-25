@@ -30,6 +30,7 @@ const subscriptionManager = require("./subscriptionManager");
 const { SoftwareUpdater, install: installSoftware } = require("./softwareUpdate");
 const { BoxHeartbeat } = require("./boxHeartbeat");
 const { HdmiOutput, hdmiTapSocket } = require("./hdmiOutput");
+const { MEDIAMTX_API_TOKEN, MEDIAMTX_AUTH, MEDIAMTX_AUTH_HEADERS } = require("./mediamtxApi");
 
 // HDMI ports → cameras: each port can show one camera's composited frames
 // (overlays drawn, before encoding). See hdmiOutput.js / hdmi-output.py.
@@ -91,6 +92,35 @@ const io = socketIO(server, {
 
 const PORT = process.env.PORT || 3000;
 
+// ── Input checks for camera sources (2026-12-24 hardening) ────────────────────
+// A device path reaches shell commands (`v4l2-ctl -d ${dev}`, udevadm, fuser),
+// and source URLs / NDI names reach GStreamer pipeline descriptions, where a
+// `!` starts a new element. Before these checks, `"device":"/dev/video0;cmd"`
+// ran cmd as dp — and again on every boot, since the source is saved.
+const SAFE_DEVICE_RE = /^\/dev\/(video\d{1,3}|v4l\/by-(id|path)\/[A-Za-z0-9:._+-]+)$/;
+function isSafeDevicePath(dev) {
+  return typeof dev === "string" && SAFE_DEVICE_RE.test(dev);
+}
+function isSafeStreamUrl(url, schemes) {
+  if (typeof url !== "string" || url.length > 2048) return false;
+  // URLs only reach GStreamer pipeline text (never a shell), where whitespace,
+  // quotes and `!` are what can break out; a URL with any of them never worked
+  // as a source anyway. `$ & ;` stay allowed — camera passwords use them.
+  if (/[\s"'`!\\]/.test(url)) return false;
+  try { return schemes.includes(new URL(url).protocol.replace(/:$/, "")); } catch (_) { return false; }
+}
+function isSafeNdiName(name) {
+  return typeof name === "string" && name.length <= 256 && !/["'`!\\\n\r\0]/.test(name);
+}
+function isSafeSavedSource(s) {
+  if (!s || typeof s !== "object") return false;
+  if (s.type === "usb")  return !s.device || isSafeDevicePath(s.device);
+  if (s.type === "rtsp") return isSafeStreamUrl(s.rtspUrl, ["rtsp", "rtsps"]);
+  if (s.type === "rtmp") return isSafeStreamUrl(s.rtmpUrl, ["rtmp", "rtmps"]);
+  if (s.type === "ndi")  return isSafeNdiName(s.ndiName);
+  return true;
+}
+
 /**
  * Assign a device to each camera slot.
  *
@@ -127,7 +157,7 @@ function _savedUsbDevice(slot) {
   const file = path.join(__dirname, slot === 2 ? "camera-source-2.json" : "camera-source.json");
   try {
     const saved = JSON.parse(fsSync.readFileSync(file, "utf8"));
-    return saved && saved.type === "usb" && saved.device ? saved.device : null;
+    return saved && saved.type === "usb" && saved.device && isSafeDevicePath(saved.device) ? saved.device : null;
   } catch (_) {
     return null; // absent or unparseable — fall through to env / auto-detect
   }
@@ -187,11 +217,26 @@ io.use((socket, next) => sessionMiddleware(socket.request, socket.request.res ||
 // Protecting them gains nothing because they contain no sensitive data.
 const PUBLIC_EXTENSIONS = new Set([".css", ".js", ".png", ".jpg", ".jpeg", ".svg", ".ico", ".woff", ".woff2", ".map"]);
 
+const _bareIp = (ip) => String(ip || "").replace(/^::ffff:/, "");
+
+/**
+ * Requests from a client on the box's own WiFi hotspot skip authentication, so
+ * venue staff joining the AP reach the interface without credentials.
+ *
+ * Both ends of the connection must be the hotspot (2026-12-24 hardening). The
+ * old test was `remoteAddress.includes("192.168.50.")`, which made every client
+ * admin on any venue LAN that happens to use 192.168.50.0/24 (the default on
+ * ASUS routers), and stayed on under BLE onboarding, where no hotspot exists.
+ * Now the client must sit in the hotspot subnet AND have reached us at the AP's
+ * own address, which only exists while the AP is up. Checking the client end
+ * too stops a LAN host that routes to 192.168.50.1 through our wired address.
+ * Takes an http.IncomingMessage — an Express req or socket.request.
+ */
 function isHotspotRequest(req) {
-  // Requests arriving from the WiFi hotspot subnet skip authentication so that
-  // venue staff connecting to the AP can reach the interface without credentials.
-  const ip = req.ip || req.connection?.remoteAddress || "";
-  return ip.includes(HOTSPOT_SUBNET);
+  const sock = req.socket || req.connection;
+  if (!sock) return false;
+  return _bareIp(sock.localAddress) === DEFAULT_AP_IP
+      && _bareIp(sock.remoteAddress).startsWith(HOTSPOT_SUBNET);
 }
 
 function requireAuth(req, res, next) {
@@ -3738,6 +3783,14 @@ app.post("/api/remote/ssh/disable", requireDpAdmin, async (req, res) => {
 // hostname (dp-stream-<last 4 of MAC>) assigned at flash/reset time.  The former
 // PUT /api/remote/name rename endpoint has been removed; use getDeviceName().
 
+/** Drops this box's own session cookie (express-session's default `connect.sid`) from a Cookie header. */
+function stripBoxSessionCookie(cookieHeader) {
+  if (!cookieHeader) return "";
+  return cookieHeader.split(";").map((c) => c.trim())
+    .filter((c) => c && !c.startsWith("connect.sid="))
+    .join("; ");
+}
+
 // Helper function to proxy any URL
 function proxyUrl(targetUrl, res, req = null) {
   const https = require("https");
@@ -3859,10 +3912,10 @@ function proxyUrl(targetUrl, res, req = null) {
       referer: targetUrl,
     };
 
-    // Forward cookies if present (needed for authentication)
-    if (req.headers.cookie) {
-      headers.cookie = req.headers.cookie;
-    }
+    // Forward cookies if present (needed for authentication) — but never the
+    // box's own session cookie, which is a login to THIS box, not to digitalpool.
+    const fwdCookie = stripBoxSessionCookie(req.headers.cookie);
+    if (fwdCookie) headers.cookie = fwdCookie;
 
     // Forward authorization header if present
     if (req.headers.authorization) {
@@ -3880,10 +3933,6 @@ function proxyUrl(targetUrl, res, req = null) {
     console.log(
       `[${requestId}] Making ${req.method} request with body (${bodyStr.length} bytes):`,
       bodyStr.substring(0, 200),
-    );
-    console.log(
-      `[${requestId}] Request headers:`,
-      JSON.stringify(headers, null, 2),
     );
 
     const proxyReq = protocol.request(options, (proxyRes) => {
@@ -3960,21 +4009,8 @@ function proxyUrl(targetUrl, res, req = null) {
   }
 }
 
-// Proxy endpoint for loading external URLs (bypasses X-Frame-Options)
-app.get("/proxy", async (req, res) => {
-  const targetUrl = req.query.url;
-
-  if (!targetUrl) {
-    return res.status(400).send("Missing 'url' query parameter");
-  }
-
-  try {
-    proxyUrl(targetUrl, res);
-  } catch (err) {
-    console.error("Proxy error:", err);
-    res.status(500).send("Failed to fetch URL: " + err.message);
-  }
-});
+// (GET /proxy?url= was removed 2026-12-24: nothing used it, and it fetched any
+// URL — localhost services, the venue LAN — for any logged-in user.)
 
 // Main page
 app.get("/", (req, res) => {
@@ -4012,7 +4048,7 @@ app.post("/api/restart", requireAuth, async (req, res) => {
 });
 
 // API endpoint to reboot the entire device (any logged-in user)
-app.post("/api/reboot", requireAuth, async (req, res) => {
+app.post("/api/reboot", requireAdmin, async (req, res) => {
   res.json({ success: true });
   setTimeout(() => {
     console.log("⚡ Device reboot requested via admin panel — running sudo reboot");
@@ -4024,7 +4060,7 @@ app.post("/api/reboot", requireAuth, async (req, res) => {
 // Optional body { wakeAt: <unix-epoch-seconds> } schedules an automatic power-on
 // via the RTC alarm — Intel/x86 (N97/N100) only; RK3588 (arm64) can't wake from
 // a full power-off, so a wake request on arm64 is rejected.
-app.post("/api/shutdown", requireAuth, express.json(), async (req, res) => {
+app.post("/api/shutdown", requireAdmin, express.json(), async (req, res) => {
   const wakeAt   = parseInt(req.body?.wakeAt, 10);
   const wantWake = Number.isFinite(wakeAt) && wakeAt > Math.floor(Date.now() / 1000);
 
@@ -4684,7 +4720,7 @@ app.get("/api/wifi/networks", async (req, res) => {
 });
 
 // Connect to a WiFi network (client mode, AP stays running)
-app.post("/api/wifi/connect", express.json(), async (req, res) => {
+app.post("/api/wifi/connect", requireAdmin, express.json(), async (req, res) => {
   const { ssid, password } = req.body || {};
   if (!ssid) return res.json({ success: false, error: "ssid is required" });
   try {
@@ -4696,7 +4732,7 @@ app.post("/api/wifi/connect", express.json(), async (req, res) => {
 });
 
 // Disconnect from current client WiFi network
-app.post("/api/wifi/disconnect", async (req, res) => {
+app.post("/api/wifi/disconnect", requireAdmin, async (req, res) => {
   try {
     const result = await wifiManager.disconnectFromNetwork();
     res.json(result);
@@ -4706,7 +4742,7 @@ app.post("/api/wifi/disconnect", async (req, res) => {
 });
 
 // Update AP SSID / password (and restart the hotspot)
-app.post("/api/wifi/ap/config", express.json(), async (req, res) => {
+app.post("/api/wifi/ap/config", requireAdmin, express.json(), async (req, res) => {
   const { ssid, password } = req.body || {};
   if (!ssid && !password)
     return res.json({ success: false, error: "Provide ssid and/or password" });
@@ -4778,13 +4814,26 @@ app.get("/api/ethernet/config", async (req, res) => {
 });
 
 // POST /api/ethernet/config — write a netplan override file and apply it
-app.post("/api/ethernet/config", express.json(), async (req, res) => {
+app.post("/api/ethernet/config", requireAdmin, express.json(), async (req, res) => {
   const { method, ip, prefix, gateway, dns } = req.body || {};
 
   if (!['dhcp', 'static'].includes(method))
     return res.json({ success: false, error: "method must be 'dhcp' or 'static'" });
   if (method === 'static' && !ip)
     return res.json({ success: false, error: "ip is required for static mode" });
+  // These go into a netplan file that root applies. Unchecked, a newline in any
+  // of them added arbitrary YAML to it (2026-12-24). IPv4 only, as the UI asks.
+  const net = require("net");
+  if (method === 'static') {
+    if (!net.isIPv4(String(ip)))
+      return res.json({ success: false, error: "ip must be an IPv4 address" });
+    if (prefix !== undefined && prefix !== '' && !/^([0-9]|[12][0-9]|3[0-2])$/.test(String(prefix)))
+      return res.json({ success: false, error: "prefix must be 0-32" });
+    if (gateway && !net.isIPv4(String(gateway)))
+      return res.json({ success: false, error: "gateway must be an IPv4 address" });
+    if (dns && !String(dns).split(/[\s,]+/).filter(Boolean).every((d) => net.isIPv4(d)))
+      return res.json({ success: false, error: "dns must be IPv4 addresses" });
+  }
 
   try {
     const iface = await _findEthernetIface();
@@ -4813,7 +4862,7 @@ app.post("/api/ethernet/config", express.json(), async (req, res) => {
         `        - ${ip}/${pfx}`,
       ];
       if (gateway) lines.push('      routes:', '        - to: default', `          via: ${gateway}`);
-      if (dns)     lines.push('      nameservers:', '        addresses:', `          - ${dns}`);
+      if (dns)     lines.push('      nameservers:', '        addresses:', ...String(dns).split(/[\s,]+/).filter(Boolean).map((d) => `          - ${d}`));
       lines.push('');
       yaml = lines.join('\n');
     }
@@ -5093,6 +5142,12 @@ function loadCameraSource(idx = 1) {
   try {
     if (fsSync.existsSync(file)) {
       const saved = JSON.parse(fsSync.readFileSync(file, "utf8"));
+      // A saved source from before the 2026-12-24 input checks may carry a
+      // value that would be run as a shell command on every start.
+      if (!isSafeSavedSource(saved)) {
+        console.warn(`⚠️  Cam${idx}: ignoring ${path.basename(file)} — its source fails the input checks`);
+        return null;
+      }
       // Validate minimal shape before trusting it
       if (saved && (saved.type === "usb" || saved.type === "rtsp" || saved.type === "rtmp" || saved.type === "ndi")) {
         let detail = "";
@@ -5780,7 +5835,7 @@ function waitForRtmpPublisher(pathName, timeoutMs = 8000) {
     const deadline = Date.now() + timeoutMs;
     function attempt() {
       const req = http.get(
-        { hostname: "127.0.0.1", port: 9997, path: `/v3/paths/get/${pathName}`, timeout: 1500 },
+        { hostname: "127.0.0.1", port: 9997, auth: MEDIAMTX_AUTH, path: `/v3/paths/get/${pathName}`, timeout: 1500 },
         (res) => {
           let body = "";
           res.on("data", (d) => { body += d; });
@@ -5827,6 +5882,20 @@ app.post("/api/camera/source", requireAuth, async (req, res) => {
   }
   if (type !== "usb" && type !== "rtsp" && type !== "rtmp" && type !== "ndi" && type !== "none") {
     return res.status(400).json({ success: false, error: "Unknown source type" });
+  }
+  // These values end up in shell commands (v4l2-ctl, udevadm, fuser) and in
+  // GStreamer pipeline descriptions, so only plain, well-formed values pass.
+  if (type === "usb" && device && !isSafeDevicePath(device)) {
+    return res.status(400).json({ success: false, error: "Not a camera device path" });
+  }
+  if (type === "rtsp" && !isSafeStreamUrl(rtspUrl, ["rtsp", "rtsps"])) {
+    return res.status(400).json({ success: false, error: "rtspUrl must be a plain rtsp:// URL" });
+  }
+  if (type === "rtmp" && !isSafeStreamUrl(rtmpUrl, ["rtmp", "rtmps"])) {
+    return res.status(400).json({ success: false, error: "rtmpUrl must be a plain rtmp:// URL" });
+  }
+  if (type === "ndi" && !isSafeNdiName(ndiName)) {
+    return res.status(400).json({ success: false, error: "Unusual characters in the NDI name" });
   }
 
   const activeSource      = getActiveSource(camIdx);
@@ -6107,7 +6176,7 @@ app.get("/api/viewer/source", requireAuth, async (req, res) => {
 
   let tracks = null;
   try {
-    const r = await fetch(`http://127.0.0.1:9997/v3/paths/get/${livePath}`, { signal: AbortSignal.timeout(1500) });
+    const r = await fetch(`http://127.0.0.1:9997/v3/paths/get/${livePath}`, { headers: MEDIAMTX_AUTH_HEADERS, signal: AbortSignal.timeout(1500) });
     if (r.ok) {
       const p = await r.json();
       if (p.ready) tracks = p.tracks || [];
@@ -6307,7 +6376,7 @@ app.get("/api/stream/test", async (req, res) => {
 function mediamtxGet(apiPath) {
   return new Promise((resolve, reject) => {
     const req = http.get(
-      { hostname: "127.0.0.1", port: 9997, path: apiPath, timeout: 2000 },
+      { hostname: "127.0.0.1", port: 9997, auth: MEDIAMTX_AUTH, path: apiPath, timeout: 2000 },
       (res) => {
         let body = "";
         res.on("data", (d) => { body += d; });
@@ -6324,7 +6393,7 @@ function mediamtxGet(apiPath) {
 function mediamtxPost(apiPath) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: "127.0.0.1", port: 9997, path: apiPath, method: "POST", timeout: 2000 },
+      { hostname: "127.0.0.1", port: 9997, auth: MEDIAMTX_AUTH, path: apiPath, method: "POST", timeout: 2000 },
       (res) => {
         res.resume(); // drain body
         if (res.statusCode >= 200 && res.statusCode < 300) resolve();
@@ -6729,15 +6798,42 @@ app.post("/api/recordings/sweep", requireAdmin, async (req, res) => {
 // This endpoint is intentionally unauthenticated — it is only reachable from
 // localhost because MediaMTX is configured with authHTTPAddress: http://127.0.0.1:3000/...
 // No IP check is performed here; the bind address is the security boundary.
+// MediaMTX actions only the box itself may use: its control API can rewrite the
+// config, including commands MediaMTX runs as root.
+const MEDIAMTX_LOCAL_ONLY_ACTIONS = new Set(["api", "metrics", "pprof"]);
+// Paths the box publishes itself (streamController rtspPath/previewPath, and the
+// legacy /stream fallback). Nobody else may publish to them. Other paths stay
+// open, so an external encoder can still push into an RTMP camera source.
+const MEDIAMTX_BOX_PATHS = new Set(["live", "live2", "preview", "preview2", "stream"]);
+
 app.post("/api/mediamtx/auth", express.json(), (req, res) => {
   try {
-    const { ip, action, path: streamPath, protocol } = req.body || {};
+    const { ip, action, path: streamPath, protocol, password } = req.body || {};
+    const local = !ip || ip === "127.0.0.1" || ip === "::1";
+
+    // Hardening (2026-12-24). This hook used to allow everything, so anyone on
+    // the venue LAN (or NetBird) could use MediaMTX's control API — which runs
+    // as root and can set shell commands (runOnReady…) — and could publish over
+    // the camera's own stream (overridePublisher kicks the box's encoder off).
+    //
+    // The API needs the app's token even from localhost: the overlay Chromium
+    // runs arbitrary web pages on this box, and their requests arrive as local.
+    if (MEDIAMTX_LOCAL_ONLY_ACTIONS.has(action)) {
+      if (local && password === MEDIAMTX_API_TOKEN) return res.sendStatus(200);
+      // MediaMTX first asks without credentials and retries with them after a
+      // 401, so a credential-less local ask is routine, not worth a log line.
+      if (!(local && !password)) console.log(`🚫 Auth hook: refused ${action} from ${ip || "local"}`);
+      return res.sendStatus(401);
+    }
 
     // Always allow the local GStreamer publisher and internal MediaMTX processes.
-    // Do NOT log these — MediaMTX calls the hook for every internal API operation
+    // Do NOT log these — MediaMTX calls the hook for every internal operation
     // (HLS segment fetches, viewer list polls, etc.), flooding the journal.
-    if (!ip || ip === "127.0.0.1" || ip === "::1") {
-      return res.sendStatus(200);
+    if (local) return res.sendStatus(200);
+
+    if (action === "publish" && MEDIAMTX_BOX_PATHS.has(String(streamPath || "").replace(/^\/+/, ""))) {
+      console.log(`🚫 Auth hook: refused ${protocol} publish to the box's own path "${streamPath}" from ${ip}`);
+      return res.sendStatus(403);
     }
 
     // Block banned IPs — connection is rejected before it is established
@@ -6748,9 +6844,10 @@ app.post("/api/mediamtx/auth", express.json(), (req, res) => {
 
     res.sendStatus(200);
   } catch (err) {
-    // Never let an unexpected error default to a rejection — log and allow
-    console.error("⚠️  Auth hook error:", err.message, "body:", JSON.stringify(req.body));
-    res.sendStatus(200);
+    // Never let an unexpected error reject a viewer — log and allow. The control
+    // API is the exception: it fails closed.
+    console.error("⚠️  Auth hook error:", err.message);
+    res.sendStatus(MEDIAMTX_LOCAL_ONLY_ACTIONS.has(req.body?.action) ? 401 : 200);
   }
 });
 
@@ -7127,7 +7224,13 @@ app.get("/video/hls/playlist.m3u8", (req, res) => {
 
 app.get("/video/hls/:segment", (req, res) => {
   const fs = require("fs");
-  const segmentPath = `/tmp/stream/${req.params.segment}`;
+  // A bare segment name only. Express decodes %2F inside a param, so this used
+  // to read any file on the box (/video/hls/..%2F..%2Fhome%2Fdp%2F…%2F.env).
+  const segment = req.params.segment;
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(ts|m3u8)$/.test(segment) || segment.includes("..")) {
+    return res.status(400).send("Bad segment name");
+  }
+  const segmentPath = `/tmp/stream/${segment}`;
 
   if (!fs.existsSync(segmentPath)) {
     return res.status(404).send("Segment not found");
@@ -7882,8 +7985,7 @@ app.get("/video/stream", async (req, res) => {
 // The session middleware was already wired into io.use() at startup so that
 // socket.request.session is populated.  Now enforce the auth check.
 io.use((socket, next) => {
-  const ip = socket.handshake.address || socket.handshake.headers["x-forwarded-for"] || "";
-  if (ip.includes(HOTSPOT_SUBNET)) return next();       // hotspot bypass
+  if (isHotspotRequest(socket.request)) return next();  // hotspot bypass (same rule as HTTP)
   if (socket.request.session?.user) return next();     // authenticated session
   next(new Error("Unauthorized"));                     // reject the connection
 });
@@ -8905,19 +9007,9 @@ server.listen(PORT, async () => {
 
 // Proxy routes for digitalpool.com (MUST be last to not interfere with our API routes)
 
-// Add CORS headers to all responses
-app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-  // Handle preflight
-  if (req.method === "OPTIONS") {
-    return res.sendStatus(200);
-  }
-
-  next();
-});
+// No blanket CORS (removed 2026-12-24). It answered every preflight with
+// `Access-Control-Allow-Origin: *`, so any web page a hotspot client opened could
+// send JSON POSTs to the API. Everything the UI needs is same-origin.
 
 app.use("/fonts", (req, res) => {
   proxyUrl(`https://digitalpool.com${req.originalUrl}`, res, req);

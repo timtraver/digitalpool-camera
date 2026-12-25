@@ -165,6 +165,11 @@ if [[ -f "$ENV_FILE" ]]; then
     else
         echo "SESSION_SECRET=${NEW_SECRET}" >> "$ENV_FILE"
     fi
+    # The NetBird *API* token is an admin credential for the whole VPN, and a box
+    # has no use for it: it joins with NETBIRD_SETUP_KEY, and the one caller of the
+    # API (deleting its own peer) is disabled for good. Never ship it (2026-12-24).
+    sed -i '/^NETBIRD_API_TOKEN=/d' "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
     chown "${APP_USER}:${APP_USER}" "$ENV_FILE" 2>/dev/null || true
 fi
 

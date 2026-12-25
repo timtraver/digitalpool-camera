@@ -177,6 +177,23 @@ serves SRT on **8891**, camera 2 on **8892**.
 - **MediaMTX** (separate systemd service) — provides the RTSP server (`:8554`), RTMP (`:8890`),
   and the WebRTC **WHEP** low-fps browser preview. The Node app proxies WHEP offers over
   Socket.IO (`whep-offer`) and manages MediaMTX paths per stream.
+  **Its auth is the app's hook (`/api/mediamtx/auth`), and it decides everything** (hardened
+  2026-12-24, migrations 0037/0038). MediaMTX runs as root and its API can set `runOn*` shell
+  commands, so the API listens on `127.0.0.1:9997` only *and* needs the app's per-run token
+  even from localhost — the overlay Chromium runs arbitrary web pages on the box, whose
+  requests arrive as local. Every API call must send it: `auth: MEDIAMTX_AUTH` /
+  `MEDIAMTX_AUTH_HEADERS` from `mediamtxApi.js` (children get `DP_MEDIAMTX_API_TOKEN`).
+  `authHTTPExclude` must stay `[]`: an excluded action skips the hook and is allowed outright.
+  Nobody but the box may publish to its own paths (`live`, `live2`, `preview`, `preview2`, `stream`).
+
+**Security rules that are easy to undo by accident (2026-12-24 review).** The hotspot login
+bypass (`isHotspotRequest`) needs *both* ends of the connection on the hotspot — client in
+`192.168.50.x` and our side at the AP address — never a substring match on the client IP.
+There is no blanket CORS. Camera device paths, source URLs, NDI names, overlay URLs and
+Ethernet settings are validated before they reach a shell, a GStreamer pipeline, Chromium or
+netplan. Boxes never carry `NETBIRD_API_TOKEN`. Note the limit: the migration runner runs repo
+code as root and `dp` may start it, so code execution as `dp` is root — keep input validation
+tight rather than relying on sudoers.
 - **NetBird** — the VPN behind the admin "Remote Access" toggle (`/api/remote/*`).
   **A box keeps its peer for life once it has enrolled** (decided 2026-11-17). Nothing on
   the box may delete the peer, stop the daemon or clear `/var/lib/netbird` — not

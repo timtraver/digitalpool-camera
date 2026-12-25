@@ -50,6 +50,7 @@ const fs = require("fs");
 const path = require("path");
 const http = require("http");
 const { spawn, exec } = require("child_process");
+const { MEDIAMTX_AUTH } = require("./mediamtxApi");
 const { promisify } = require("util");
 
 const execAsync = promisify(exec);
@@ -321,7 +322,7 @@ class RecordingManager extends EventEmitter {
   _mediamtxGet(apiPath) {
     return new Promise((resolve, reject) => {
       const req = http.get(
-        { hostname: "127.0.0.1", port: 9997, path: apiPath, timeout: 2000 },
+        { hostname: "127.0.0.1", port: 9997, auth: MEDIAMTX_AUTH, path: apiPath, timeout: 2000 },
         (res) => {
           let body = "";
           res.on("data", (d) => { body += d; });

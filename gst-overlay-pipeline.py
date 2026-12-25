@@ -2404,10 +2404,17 @@ def main():
 
             def _preview_viewer_poller():
                 api_url = f"http://127.0.0.1:9997/v3/paths/get/{preview_path_name}"
+                # The API needs the app's per-run token (mediamtxApi.js), which
+                # arrives in our environment from streamController.
+                import base64
+                _api_req = urllib.request.Request(api_url, headers={
+                    "Authorization": "Basic " + base64.b64encode(
+                        ("dpapp:" + os.environ.get("DP_MEDIAMTX_API_TOKEN", "")).encode()).decode(),
+                })
                 while True:
                     n = 0
                     try:
-                        with urllib.request.urlopen(api_url, timeout=1.5) as resp:
+                        with urllib.request.urlopen(_api_req, timeout=1.5) as resp:
                             data = json.load(resp)
                         n = len(data.get("readers") or [])
                     except Exception:

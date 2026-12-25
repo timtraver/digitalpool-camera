@@ -340,6 +340,10 @@ class PuppeteerOverlay extends EventEmitter {
    * @param {number} options.jsDelay - Time to wait for JS execution before screenshot (ms, default 2000)
    */
   setOverlayUrl(url, options = {}) {
+    if (url && url.trim() && !PuppeteerOverlay.isAllowedOverlayUrl(url.trim())) {
+      console.warn(`🚫 Overlay URL refused (only http/https pages; no local files or box services): ${url.trim()}`);
+      url = null; // treated as "no overlay" below
+    }
     if (url && url.trim()) {
       const trimmed = url.trim();
       const urlChanged = trimmed !== this._overlayUrl;
@@ -997,6 +1001,29 @@ class PuppeteerOverlay extends EventEmitter {
     });
   }
 }
+
+/**
+ * Whether Chromium may render this as an overlay (2026-12-24 hardening).
+ *
+ * Without a check an overlay of file:///home/dp/digitalpool-camera/.env, or
+ * http://127.0.0.1:9997/..., was rendered into the preview and the stream.
+ * Allowed: http(s) pages anywhere, including the venue LAN; on the box itself
+ * only the app's own port (local overlay pages such as /overlay.html).
+ */
+PuppeteerOverlay.isAllowedOverlayUrl = function isAllowedOverlayUrl(url) {
+  let u;
+  try { u = new URL(url); } catch (_) { return false; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const loopback = host === "localhost" || host.endsWith(".localhost") || host === "::1"
+    || host === "0.0.0.0" || /^127\./.test(host) || /^::ffff:127\./.test(host);
+  if (loopback) {
+    const appPort = String(process.env.PORT || 3000);
+    return (u.port || (u.protocol === "https:" ? "443" : "80")) === appPort;
+  }
+  if (/^169\.254\./.test(host)) return false; // link-local
+  return true;
+};
 
 module.exports = PuppeteerOverlay;
 

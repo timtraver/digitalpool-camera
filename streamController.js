@@ -7,6 +7,7 @@ const path = require("path");
 const tsTimestamps = require("./tsTimestamps");
 const audioFilter = require("./audioFilter");
 const { hdmiTapSocket } = require("./hdmiOutput");
+const { MEDIAMTX_AUTH } = require("./mediamtxApi");
 
 // Audio level meter (web UI). astats measures each audio frame (~21 ms at
 // 48 kHz) and ametadata prints the result to fd 3, a pipe _spawnAudioFfmpeg()
@@ -3144,7 +3145,7 @@ class StreamController extends EventEmitter {
 
     const poll = () => {
       const req = http.get(
-        { hostname: "127.0.0.1", port: 9997, path: `/v3/paths/get/${this.mediamtxPathName}`, timeout: 2000 },
+        { hostname: "127.0.0.1", port: 9997, auth: MEDIAMTX_AUTH, path: `/v3/paths/get/${this.mediamtxPathName}`, timeout: 2000 },
         (res) => {
           let body = "";
           res.on("data", (d) => { body += d; });
@@ -3319,7 +3320,7 @@ class StreamController extends EventEmitter {
     const http = require("http");
     return new Promise((resolve) => {
       const req = http.get(
-        { hostname: "127.0.0.1", port: 9997, path: `/v3/paths/get/${this.watchdogPathName}`, timeout: 2000 },
+        { hostname: "127.0.0.1", port: 9997, auth: MEDIAMTX_AUTH, path: `/v3/paths/get/${this.watchdogPathName}`, timeout: 2000 },
         (res) => {
           let body = "";
           res.on("data", (d) => { body += d; });

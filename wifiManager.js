@@ -523,25 +523,26 @@ class WifiManager extends EventEmitter {
     // Remove stale profile if any
     await this._run(`nmcli connection delete "${AP_CONNECTION_NAME}" 2>/dev/null`);
 
-    const cmd = [
-      'nmcli connection add',
-      `type wifi`,
-      `ifname "${this.wifiIface}"`,
-      `con-name "${AP_CONNECTION_NAME}"`,
-      `autoconnect no`,
-      `ssid "${this.apSsid}"`,
-      `--`,
-      `wifi.mode ap`,
-      `wifi.band bg`,
-      `wifi.channel ${AP_CHANNEL}`,
-      `wifi-sec.key-mgmt wpa-psk`,
-      `wifi-sec.psk "${this.apPassword}"`,
-      `ipv4.method shared`,
-      `ipv4.addresses "${this.apIp}/${AP_SUBNET_PREFIX}"`,
-      `ipv6.method ignore`,
-    ].join(' ');
-
-    const r = await this._run(cmd);
+    // argv, not a shell string (2026-12-24): the SSID and password come from
+    // POST /api/wifi/ap/config, and a `"` in either used to break out of the
+    // quotes into the shell.
+    const r = await this._runArgs('nmcli', [
+      'connection', 'add',
+      'type', 'wifi',
+      'ifname', this.wifiIface,
+      'con-name', AP_CONNECTION_NAME,
+      'autoconnect', 'no',
+      'ssid', this.apSsid,
+      '--',
+      'wifi.mode', 'ap',
+      'wifi.band', 'bg',
+      'wifi.channel', String(AP_CHANNEL),
+      'wifi-sec.key-mgmt', 'wpa-psk',
+      'wifi-sec.psk', this.apPassword,
+      'ipv4.method', 'shared',
+      'ipv4.addresses', `${this.apIp}/${AP_SUBNET_PREFIX}`,
+      'ipv6.method', 'ignore',
+    ]);
     if (!r.ok) { console.error('❌ AP profile create failed:', r.err); return false; }
     console.log('✅ AP profile created');
     return true;
