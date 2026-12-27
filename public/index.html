@@ -1363,6 +1363,8 @@
                     <span class="wifi-label">Updates</span>
                     <span class="wifi-value" id="updateCheckStatus">Checking…</span>
                   </div>
+                  <button class="btn-wifi-action" id="installUpdateBtn" style="display:none;margin-top:6px;width:100%;background:rgba(59,130,246,0.25);border-color:rgba(59,130,246,0.6)">⬆️ Install Update</button>
+                  <div class="wifi-msg" id="installUpdateMsg"></div>
                   <button class="btn-wifi-action" id="checkUpdatesBtn" style="margin-top:6px;width:100%;background:rgba(255,255,255,0.06);border-color:rgba(255,255,255,0.2)">🔍 Check for Updates</button>
                   <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
                     <button class="btn-wifi-action" id="updateSoftwareBtn">⬆️ Update to Latest</button>
@@ -1665,7 +1667,7 @@
     <script src="/socket.io/socket.io.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <script src="audio-meter.js?v=1"></script>
-    <script src="app.js?v=29"></script>
+    <script src="app.js?v=30"></script>
     <script src="restream.js?v=3"></script>
   </body>
 </html>

@@ -5743,6 +5743,8 @@ setInterval(loadDeviceIp, 15000);
       const available = Boolean(d.success && d.available);
       if (badge) badge.style.display = available ? "inline-block" : "none";
       if (dot) dot.style.display = available ? "inline" : "none";
+      const installBtn = document.getElementById("installUpdateBtn");
+      if (installBtn) installBtn.style.display = available && !d.installing ? "block" : "none";
       if (!status) return;
       if (!d.success) {
         status.textContent = "⚠️ " + (d.error || "Check failed");
@@ -5766,6 +5768,49 @@ setInterval(loadDeviceIp, 15000);
   if (isAdminUser) {
     checkForUpdates();
     document.getElementById("checkUpdatesBtn")?.addEventListener("click", () => checkForUpdates(true));
+
+    // Latest version only, forward only (POST /api/software/install). Picking
+    // a version or rolling back stays in dpadmin's version history below.
+    document.getElementById("installUpdateBtn")?.addEventListener("click", async () => {
+      const btn = document.getElementById("installUpdateBtn");
+      const msg = document.getElementById("installUpdateMsg");
+      if (!confirm("Install the latest software now?\n\nThe camera software restarts, so any stream " +
+                   "or recording running now stops for about a minute. This page reloads by itself.")) return;
+      btn.disabled = true;
+      btn.textContent = "⏳ Installing…";
+      msg.textContent = "Downloading and installing — this can take a minute or two…";
+      msg.style.color = "#facc15";
+      const pollUntilBack = () => {
+        const poll = async () => {
+          try {
+            const pr = await fetch("/api/status");
+            if (pr.ok) { setTimeout(() => window.location.reload(), 1500); return; }
+          } catch { /* still restarting */ }
+          setTimeout(poll, 2000);
+        };
+        setTimeout(poll, 3000);
+      };
+      try {
+        const r = await fetch("/api/software/install", { method: "POST" });
+        const d = await r.json();
+        if (!d.success) {
+          msg.textContent = (d.code === "UP_TO_DATE" ? "✅ " : "❌ ") + d.error;
+          msg.style.color = d.code === "UP_TO_DATE" ? "#4ade80" : "#f87171";
+          btn.disabled = false;
+          btn.textContent = "⬆️ Install Update";
+          if (d.code === "UP_TO_DATE") checkForUpdates();
+          return;
+        }
+        msg.textContent = "🔄 Restarting…";
+        showRestartingModal("Installing Update…", "The camera is restarting with the new software — this page will reload automatically.", d.update);
+        pollUntilBack();
+      } catch {
+        // The restart beat the answer — wait for it to come back
+        msg.textContent = "🔄 Restarting…";
+        showRestartingModal("Installing Update…", "The camera is restarting with the new software — this page will reload automatically.");
+        pollUntilBack();
+      }
+    });
   } else {
     document.getElementById("updateCheckStatus")?.closest(".wifi-info-row")?.remove();
     document.getElementById("checkUpdatesBtn")?.remove();

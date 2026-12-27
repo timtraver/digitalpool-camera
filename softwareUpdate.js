@@ -266,6 +266,45 @@ class SoftwareUpdater {
     return { from: check.from, to: check.to };
   }
 
+  /**
+   * The admin page's "Install Update" (any admin, not just dpadmin): the
+   * latest version and nothing else, and only as a forward move. Unlike
+   * startNow it waits for the install, so the page can show what was
+   * installed; it does NOT restart (the caller answers first, then exits).
+   * Throws with code UP_TO_DATE, INSTALLING or CHECK_FAILED.
+   */
+  async installLatest(reason) {
+    if (this.installing) {
+      const err = new Error("An update is already being installed.");
+      err.code = "INSTALLING";
+      throw err;
+    }
+    let check;
+    try {
+      check = await this.checkForUpdate({ fresh: true });
+    } catch (e) {
+      const err = new Error("Could not reach the update server — is the camera online?");
+      err.code = "CHECK_FAILED";
+      throw err;
+    }
+    if (!check.available) {
+      this._clear();
+      const err = new Error("This camera already has the latest software.");
+      err.code = "UP_TO_DATE";
+      throw err;
+    }
+    this.installing = true;
+    this.log(`installing ${check.target} (${reason})`);
+    try {
+      const result = await install(check.target);
+      this._clear();
+      return result;
+    } catch (e) {
+      this.installing = false;
+      throw e;
+    }
+  }
+
   _installAndRestart(target, reason) {
     this.installing = true;
     this.state.lastAttempt = new Date().toISOString();

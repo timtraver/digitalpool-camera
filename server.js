@@ -4062,6 +4062,24 @@ app.get("/api/software/check", requireAdmin, async (req, res) => {
   }
 });
 
+// Install the latest software (any admin). Latest main only, and only forward —
+// choosing a version or rolling back stays with dpadmin's /api/update. Answers
+// with what was installed (for the restarting overlay), then restarts.
+app.post("/api/software/install", requireAdmin, async (req, res) => {
+  const who = req.session?.user?.username || "hotspot";
+  try {
+    const { output, migrations, update } = await softwareUpdater.installLatest(`admin page, ${who}`);
+    res.json({ success: true, output, migrations, update });
+  } catch (e) {
+    const status = e.code === "UP_TO_DATE" || e.code === "INSTALLING" ? 409 : e.code === "CHECK_FAILED" ? 503 : 500;
+    return res.status(status).json({ success: false, code: e.code || null, error: e.message });
+  }
+  setTimeout(() => {
+    console.log(`🔄 Software update installed from the admin page by ${who} — restarting`);
+    process.exit(0);
+  }, 800);
+});
+
 // API endpoint to restart the service without updating code (any logged-in user)
 // process.exit(0) causes systemd (Restart=always) to bring it straight back up.
 app.post("/api/restart", requireAuth, async (req, res) => {
