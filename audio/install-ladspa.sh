@@ -38,8 +38,13 @@ build_here() {
     # — and then every apt-get install exits non-zero no matter how well the
     # package we asked for installed. Trusting that status cost one device its
     # filter while ladspa-sdk sat correctly installed on disk.
-    apt-get update -qq || true
-    apt-get install -y ladspa-sdk || true
+    #
+    # Wait for the dpkg lock rather than failing on it: on 2026-10-22 76ff ran
+    # this while unattended-upgrades held the lock, both 0020 and its retry
+    # 0021 gave up within seconds, and the box streamed unfiltered for two
+    # months (fixed by 0039).
+    apt-get -o DPkg::Lock::Timeout=600 update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y ladspa-sdk || true
   fi
   if [ ! -f /usr/include/ladspa.h ]; then
     echo "LADSPA headers still missing after apt — cannot build."
