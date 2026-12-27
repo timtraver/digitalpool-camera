@@ -141,13 +141,47 @@ def measure():
     return None, None, None
 
 
+# linux/rtc.h: struct rtc_time is nine ints (sec, min, hour, mday, mon 0-11,
+# year-1900, wday, yday, isdst); _IOW('p', 0x0a, …) and _IOR('p', 0x09, …).
+RTC_DEVICE = "/dev/rtc0"
+RTC_SET_TIME = 0x4024700A
+RTC_RD_TIME = 0x80247009
+RTC_TIME = struct.Struct("9i")
+
+
+def save_rtc():
+    """Write the system time (UTC) into the hardware clock, and read it back.
+
+    hwclock is not installed on these boxes (Ubuntu 24.04 moved it to
+    util-linux-extra), so this talks to the RTC driver directly — the same
+    ioctl hwclock uses. The RTC keeps UTC here (timedatectl: "RTC in local TZ:
+    no"). Returns the RTC's error against the system clock in seconds, or None.
+    """
+    import fcntl
+    now = time.time()
+    # Write at the top of a second: the RTC has whole seconds only.
+    time.sleep(1 - (now % 1))
+    t = time.gmtime()
+    packed = RTC_TIME.pack(t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon - 1,
+                           t.tm_year - 1900, (t.tm_wday + 1) % 7, t.tm_yday - 1, 0)
+    with open(RTC_DEVICE, "rb", buffering=0) as rtc:
+        fcntl.ioctl(rtc, RTC_SET_TIME, packed)
+        back = bytearray(RTC_TIME.size)
+        fcntl.ioctl(rtc, RTC_RD_TIME, back)
+    sec, mi, hr, mday, mon, year, _, _, _ = RTC_TIME.unpack(back)
+    import calendar
+    rtc_epoch = calendar.timegm((year + 1900, mon + 1, mday, hr, mi, sec, 0, 0, 0))
+    return rtc_epoch - time.time()
+
+
 def step(offset):
     target = time.time() + offset
     time.clock_settime(time.CLOCK_REALTIME, target)
     try:
-        subprocess.run(["hwclock", "--systohc", "--utc"], capture_output=True, timeout=10)
+        err = save_rtc()
+        log(f"hardware clock saved (reads back {err:+.1f} s from the system clock)")
     except Exception as e:
-        log(f"hwclock: {e}")
+        log(f"hardware clock not saved: {type(e).__name__}: {e}")
     try:
         if os.path.exists(TIMESYNC_STAMP):
             os.utime(TIMESYNC_STAMP)
@@ -156,6 +190,15 @@ def step(offset):
 
 
 def main():
+    if "--save-rtc" in sys.argv[1:]:
+        # Migration 0041: copy a known-good system clock into the hardware clock
+        # once, so boxes whose RTC still holds an old date boot closer to now.
+        if not clock_synchronised():
+            log("--save-rtc: system clock not synchronised — hardware clock left alone")
+            return 0
+        err = save_rtc()
+        log(f"--save-rtc: hardware clock saved (reads back {err:+.1f} s from the system clock)")
+        return 0
     if clock_synchronised():
         return 0
     offset, source, idle_threshold = measure()
