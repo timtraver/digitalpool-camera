@@ -4037,6 +4037,31 @@ app.get("/api/version", (req, res) => {
   }
 });
 
+// Whether newer software is available (admins). The admin page asks once it
+// loads after a login; softwareUpdater reuses a check made in the last five
+// minutes, so reloads don't fetch again. ?fresh=1 always fetches. Only a forward
+// move counts: a bench box ahead of main shows as up to date. A failed fetch (no
+// internet) is reported as such, with the running version still filled in.
+app.get("/api/software/check", requireAdmin, async (req, res) => {
+  let current = null;
+  try {
+    const { stdout } = await execAsync('git log -1 --format="%h|%cd" --date=format:"%Y-%m-%d"', { cwd: __dirname });
+    const [hash, date] = stdout.trim().split("|");
+    current = { hash, date };
+  } catch { /* not a git checkout */ }
+  try {
+    const c = await softwareUpdater.checkForUpdate({ fresh: req.query.fresh === "1" });
+    res.json({
+      success: true, current,
+      available: c.available, from: c.from, to: c.to, commits: c.commits,
+      checkedAt: new Date(c.at).toISOString(),
+      installing: softwareUpdater.installing,
+    });
+  } catch (e) {
+    res.json({ success: false, current, error: "Could not reach the update server — is the camera online?" });
+  }
+});
+
 // API endpoint to restart the service without updating code (any logged-in user)
 // process.exit(0) causes systemd (Restart=always) to bring it straight back up.
 app.post("/api/restart", requireAuth, async (req, res) => {

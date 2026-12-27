@@ -1063,6 +1063,7 @@
             <span>🔐 Admin Settings</span>
             <span id="regRequiredBadge" style="display:none;background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.5);border-radius:4px;padding:2px 8px;font-size:11px;font-weight:600;color:rgba(245,158,11,0.95);margin-left:8px">⚠️ Registration Required</span>
             <span id="subRequiredBadge" style="display:none;background:rgba(239,68,68,0.18);border:1px solid rgba(239,68,68,0.5);border-radius:4px;padding:2px 8px;font-size:11px;font-weight:600;color:rgba(248,113,113,0.95);margin-left:8px">⛔ Subscription Required</span>
+            <span id="updateAvailableBadge" style="display:none;background:rgba(59,130,246,0.18);border:1px solid rgba(59,130,246,0.5);border-radius:4px;padding:2px 8px;font-size:11px;font-weight:600;color:rgba(147,197,253,0.95);margin-left:8px">⬆️ Update Available</span>
             <span class="settings-card-chevron" id="adminSettingsChevron">▶</span>
           </div>
           <div class="settings-card-body" id="adminSettingsBody" style="display:none">
@@ -1352,12 +1353,17 @@
             <!-- Software Version -->
             <div class="admin-section" id="versionSection">
               <details class="admin-collapsible">
-                <summary class="admin-section-title">ℹ️ Software Version</summary>
+                <summary class="admin-section-title">ℹ️ Software Version <span id="updateAvailableDot" style="display:none;color:#93c5fd;font-size:11px;margin-left:6px">● update available</span></summary>
                 <div class="admin-collapsible-body">
                   <div class="wifi-info-row">
                     <span class="wifi-label">Camera Control</span>
                     <span class="wifi-value" id="softwareVersion">—</span>
                   </div>
+                  <div class="wifi-info-row">
+                    <span class="wifi-label">Updates</span>
+                    <span class="wifi-value" id="updateCheckStatus">Checking…</span>
+                  </div>
+                  <button class="btn-wifi-action" id="checkUpdatesBtn" style="margin-top:6px;width:100%;background:rgba(255,255,255,0.06);border-color:rgba(255,255,255,0.2)">🔍 Check for Updates</button>
                   <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
                     <button class="btn-wifi-action" id="updateSoftwareBtn">⬆️ Update to Latest</button>
                     <button class="btn-wifi-action" id="loadCommitsBtn" style="background:rgba(99,102,241,0.2);border-color:rgba(99,102,241,0.5)">📋 Load Version History</button>
@@ -1659,7 +1665,7 @@
     <script src="/socket.io/socket.io.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <script src="audio-meter.js?v=1"></script>
-    <script src="app.js?v=28"></script>
+    <script src="app.js?v=29"></script>
     <script src="restream.js?v=3"></script>
   </body>
 </html>

@@ -5717,9 +5717,59 @@ setInterval(loadDeviceIp, 15000);
       const r = await fetch("/api/version");
       const d = await r.json();
       const el = document.getElementById("softwareVersion");
-      if (el) el.textContent = `v${d.version}`;
+      if (el && !el.dataset.commit) el.textContent = `v${d.version}`;
     } catch { /* silently ignore */ }
   })();
+
+  // ── Update check (admins) ────────────────────────────────────
+  // Asked once per page load after login; the server reuses a check from the
+  // last five minutes, so reloading doesn't fetch again. The button forces one.
+  const isAdminUser = currentUser.role === "admin" || currentUser.hotspot;
+  async function checkForUpdates(fresh = false) {
+    const status = document.getElementById("updateCheckStatus");
+    const badge  = document.getElementById("updateAvailableBadge");
+    const dot    = document.getElementById("updateAvailableDot");
+    const btn    = document.getElementById("checkUpdatesBtn");
+    if (status) { status.textContent = "Checking…"; status.style.color = ""; }
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch("/api/software/check" + (fresh ? "?fresh=1" : ""));
+      const d = await r.json();
+      const ver = document.getElementById("softwareVersion");
+      if (ver && d.current?.hash) {
+        ver.dataset.commit = d.current.hash;
+        ver.textContent = `${d.current.hash} (${d.current.date})`;
+      }
+      const available = Boolean(d.success && d.available);
+      if (badge) badge.style.display = available ? "inline-block" : "none";
+      if (dot) dot.style.display = available ? "inline" : "none";
+      if (!status) return;
+      if (!d.success) {
+        status.textContent = "⚠️ " + (d.error || "Check failed");
+        status.style.color = "#fbbf24";
+      } else if (d.installing) {
+        status.textContent = "🔄 Installing an update…";
+        status.style.color = "#facc15";
+      } else if (available) {
+        status.textContent = `⬆️ ${d.commits} update${d.commits === 1 ? "" : "s"} available (${d.from} → ${d.to})`;
+        status.style.color = "#93c5fd";
+      } else {
+        status.textContent = "✅ Up to date";
+        status.style.color = "#4ade80";
+      }
+    } catch {
+      if (status) { status.textContent = "⚠️ Check failed"; status.style.color = "#fbbf24"; }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+  if (isAdminUser) {
+    checkForUpdates();
+    document.getElementById("checkUpdatesBtn")?.addEventListener("click", () => checkForUpdates(true));
+  } else {
+    document.getElementById("updateCheckStatus")?.closest(".wifi-info-row")?.remove();
+    document.getElementById("checkUpdatesBtn")?.remove();
+  }
 
   // ── Timezone ──────────────────────────────────────────────────
   (async () => {
