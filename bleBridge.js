@@ -140,6 +140,9 @@ class BleBridge {
     this.isRegistered = deps.isRegistered || (() => false);
     this.loadRemoteConfig = deps.loadRemoteConfig || (() => ({}));
     this.checkInternetCached = deps.checkInternetCached || (async () => false);
+    // The full diagnosis (connectivity.js), for net.status and the registration gates.
+    this.checkConnectivityCached = deps.checkConnectivityCached ||
+      (async (opts) => ({ internet: await this.checkInternetCached(opts), problem: null, probes: {} }));
     this.wifiManager = deps.wifiManager || null;
     this.createHandoffToken = deps.createHandoffToken || null;
     this.registerWith = deps.registerWith || null;
@@ -900,9 +903,22 @@ class BleBridge {
       } catch { /* leave it inactive */ }
     }
 
-    const internet = await this.checkInternetCached();
+    const conn = await this.checkConnectivityCached();
     return {
-      internet,
+      // true when the box reaches the internet at all — before 2026-12-27 it
+      // meant "vpn.digitalpool.com answered", which made a box on a network
+      // that blocked only that host report itself offline.
+      internet: conn.internet,
+      // Why not, when something is unreachable (§6.20): null, NO_INTERNET,
+      // CAPTIVE_PORTAL, CLOCK, DIGITALPOOL_BLOCKED or VPN_BLOCKED.
+      problem: conn.problem,
+      // Per target: { host, ok, ms, error, detail } — error is DNS, TIMEOUT,
+      // REFUSED, RESET, NO_ROUTE, CLOCK, TLS, CAPTIVE or ERROR.
+      reachability: conn.probes,
+      clock: conn.clock || null,
+      // false: no time server has answered since boot, so `clock` may be days
+      // behind (these boards lose the time when unplugged).
+      clockSynced: conn.clockSynced == null ? null : conn.clockSynced,
       // How the last join attempt ended, for a phone that reconnected after
       // losing its link partway through one.
       lastConnect: this.lastConnect,
@@ -1414,10 +1430,7 @@ class BleBridge {
     if (!this.looksLikeIdToken(idToken)) {
       throw new BleError("BAD_REQUEST", "A valid sign-in token is required");
     }
-    if (!(await this.checkInternetCached({ fresh: true }))) {
-      throw new BleError("NO_INTERNET",
-        "The camera has no internet connection, so it cannot be removed from the venue.");
-    }
+    await this._requireDigitalPool("The camera has no internet connection, so it cannot be removed from the venue.");
 
     const result = await this.removeRegistration(idToken);
     if (!result.ok) throw new BleError(result.code, result.message);
@@ -1427,6 +1440,36 @@ class BleBridge {
     await this._pushAdvState().catch(() => {});
     this.log("registration removed at the app's request");
     return { removed: true };
+  }
+
+  /**
+   * Registering and removing need DigitalPool's servers, not just the internet.
+   * Both answer NO_INTERNET either way, so an app that predates §6.20 still
+   * shows its error, but the message names the real cause. The VPN being
+   * blocked does not stop either (it only costs remote support).
+   */
+  async _requireDigitalPool(offlineMessage) {
+    const conn = await this.checkConnectivityCached({ fresh: true });
+    if (!conn.internet) {
+      const msg = conn.problem === "CLOCK"
+        ? "The camera's clock is wrong, so it cannot make secure connections. Restart it and try again."
+        : conn.problem === "CAPTIVE_PORTAL"
+          ? "This network needs a sign-in page before it reaches the internet. Use a different network or Ethernet."
+          : offlineMessage;
+      throw new BleError("NO_INTERNET", msg);
+    }
+    // CLOCK only blocks when it is DigitalPool's certificate that fails: a
+    // wrong clock that only breaks the VPN still lets the box register.
+    const dpClock = conn.problem === "CLOCK" && conn.probes && conn.probes.digitalpool &&
+                    conn.probes.digitalpool.error === "CLOCK";
+    if (conn.problem === "DIGITALPOOL_BLOCKED" || dpClock) {
+      const why = conn.probes && conn.probes.digitalpool ? ` (${conn.probes.digitalpool.error})` : "";
+      throw new BleError("NO_INTERNET",
+        dpClock
+          ? "The camera's clock is wrong, so it cannot make secure connections. Restart it and try again."
+          : `The camera is online, but this network is blocking DigitalPool's servers${why}. ` +
+            "Ask whoever runs the network to allow digitalpool.com, or use a different network.");
+    }
   }
 
   /** How the last registration attempt ended, for a phone that reconnected. */
@@ -1451,10 +1494,7 @@ class BleBridge {
       // Deliberately says nothing about the value itself.
       throw new BleError("BAD_REQUEST", "A valid sign-in token is required");
     }
-    if (!(await this.checkInternetCached({ fresh: true }))) {
-      throw new BleError("NO_INTERNET",
-        "The camera has no internet connection yet. Connect it to WiFi first.");
-    }
+    await this._requireDigitalPool("The camera has no internet connection yet. Connect it to WiFi first.");
 
     this.registering = true;
     this.lastRegister = { stage: "netbird", done: false, at: Date.now() };

@@ -1584,6 +1584,73 @@ has no such port), `UNKNOWN_COMMAND` from a box built before this — check `inf
 is plugged in and nothing about the account. `hdmi.set` is `scopes: GRANTED` — choosing what
 a venue's screens show is a change, not a read.
 
+### 6.20 `net.status` — why a box is not online (2026-12-27)
+
+**What changed.** `internet` used to mean "vpn.digitalpool.com answered a HEAD request
+within 5 s". A network that broke only that one host made a working box report itself
+offline, and the app told the venue to plug in a cable. That happened to dp-duocast-4704.
+Its hardware clock does not keep time with the power off, and no time server had answered
+since it was unplugged, so its clock was stuck at Dec 20. vpn.digitalpool.com renewed its
+certificate on Dec 25, which that clock rejected as "not yet valid". DigitalPool's other
+servers have older certificates, so alerts and heartbeats kept working.
+
+`internet` now means what it says: true when **any** of four targets answers
+(`connectivity.js`). Any app version that reads only `internet` stops showing "offline"
+for a box that is online. Three fields were added:
+
+```json
+{
+  "internet": true,
+  "problem": "CLOCK",
+  "clock": "2026-12-20T12:34:09.000Z",
+  "clockSynced": false,
+  "reachability": {
+    "internet":    { "host": "connectivity-check.ubuntu.com", "ok": true,  "error": null,    "ms": 203,  "detail": "HTTP 204" },
+    "internet2":   { "host": "www.google.com",                "ok": true,  "error": null,    "ms": 63,   "detail": "HTTP 204" },
+    "digitalpool": { "host": "us-central1-digital-pool.cloudfunctions.net", "ok": true, "error": null, "ms": 100, "detail": "HTTP 404" },
+    "vpn":         { "host": "vpn.digitalpool.com",           "ok": false, "error": "CLOCK", "ms": 41,   "detail": "CERT_NOT_YET_VALID" }
+  },
+  "ethernet": { },
+  "wifi": { }
+}
+```
+
+`problem` sums up the result in one code. Codes are listed in priority order:
+
+| `problem` | Meaning | What the app should say |
+|---|---|---|
+| `null` | Everything answered | nothing |
+| `CLOCK` | A certificate was "not yet valid" or "expired" (`clockSynced: false` confirms it) | "The camera's clock is wrong. Connect it to a network that allows time sync (or Ethernet) and restart it." |
+| `NO_INTERNET` | Nothing answered | today's "This box isn't online" |
+| `CAPTIVE_PORTAL` | The only answers were login or filter pages | "This network needs a sign-in page. Use another network or Ethernet." |
+| `DIGITALPOOL_BLOCKED` | The internet works but DigitalPool's servers do not answer | "Online, but this network is blocking DigitalPool. Ask the network's admin to allow digitalpool.com." |
+| `VPN_BLOCKED` | Everything except the VPN server answers; streaming works, but remote support does not | at most a quiet note; nothing is broken for the venue |
+
+`reachability.<target>.error` gives the reason for each target that failed:
+
+| `error` | Meaning |
+|---|---|
+| `DNS` | The name did not resolve |
+| `TIMEOUT` | No answer within 5 s |
+| `REFUSED` | The connection was refused |
+| `RESET` | The connection was cut |
+| `NO_ROUTE` | No route to the host |
+| `CLOCK` | The certificate's dates were rejected; see above |
+| `TLS` | Another certificate problem, usually a firewall intercepting HTTPS |
+| `CAPTIVE` | A plain-HTTP check got a page back instead of 204 |
+| `ERROR` | Anything else (`detail` has the raw error) |
+
+The answer is cached for 10 s and shared with the advertised `INTERNET` state bit. That
+bit now also means "any target answered".
+
+**Registration.** `register.*` and `register.remove` still answer `NO_INTERNET`, so older
+apps keep working, but the message now names the actual cause:
+- DigitalPool blocked: "online, but this network is blocking DigitalPool's servers (TIMEOUT)…".
+- DigitalPool's own certificate failing on the clock: "the camera's clock is wrong…".
+- A captive portal: "this network needs a sign-in page…".
+
+A blocked VPN on its own does not stop registration.
+
 ## 7. Authentication
 
 ### 7.1 Threat model

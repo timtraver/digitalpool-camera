@@ -28,6 +28,7 @@ const { AlertMailer } = require("./alertMailer");
 const { callDigitalPoolFunction } = require("./digitalpoolApi");
 const subscriptionManager = require("./subscriptionManager");
 const { SoftwareUpdater, install: installSoftware } = require("./softwareUpdate");
+const connectivity = require("./connectivity");
 const { BoxHeartbeat } = require("./boxHeartbeat");
 const { HdmiOutput, hdmiTapSocket } = require("./hdmiOutput");
 const { MEDIAMTX_API_TOKEN, MEDIAMTX_AUTH, MEDIAMTX_AUTH_HEADERS } = require("./mediamtxApi");
@@ -515,6 +516,7 @@ if ((process.env.ONBOARDING_MODE || "auto") !== "hotspot") {
     isRegistered:        () => isRegistered(),
     loadRemoteConfig:    () => loadRemoteConfig(),
     checkInternetCached: (opts) => checkInternetCached(opts),
+    checkConnectivityCached: (opts) => checkConnectivityCached(opts),
     createHandoffToken:  (identity) => createHandoffToken(identity),
     getDisplayName:      () => getDisplayName(),
     registerWith:        (credentials, opts) => registerWith(credentials, opts),
@@ -2852,47 +2854,43 @@ function isRegistered() {
   return false;
 }
 
-/**
- * Probe whether the device has an outbound internet connection by attempting a
- * HEAD request to the NetBird management URL (or vpn.digitalpool.com as the
- * default).  Resolves to true/false within 5 s.
- */
-function checkInternet() {
-  return new Promise((resolve) => {
-    const raw = (process.env.NETBIRD_MANAGEMENT_URL || "https://vpn.digitalpool.com")
-      .replace(/\/$/, "");
-    const mod = raw.startsWith("https") ? require("https") : require("http");
-    try {
-      const req = mod.request(raw, { method: "HEAD", timeout: 5000 }, () => {
-        resolve(true);
-      });
-      req.on("error", () => resolve(false));
-      req.on("timeout", () => { req.destroy(); resolve(false); });
-      req.end();
-    } catch { resolve(false); }
-  });
-}
-
-// A probe costs up to 5 s and the UI polls for it, so the answer is shared for a
-// few seconds and concurrent callers wait on one request rather than starting
-// their own. `fresh` skips the cache, for the button whose entire job is to ask
-// again right now.
-let _internetCache = { at: 0, ok: false, inflight: null };
+// Whether the box is online, and why not when it isn't (connectivity.js). It
+// used to be one HEAD to vpn.digitalpool.com, so a network that blocked only
+// that host made a working box report itself offline (4704, 2026-12-27).
+//
+// A check costs up to 5 s and the UI and the BLE advertiser both poll it, so
+// the answer is shared for a few seconds and concurrent callers wait on one
+// check rather than starting their own. `fresh` skips the cache, for the
+// button whose entire job is to ask again right now.
+let _connCache = { at: 0, result: null, inflight: null };
+let _connLastLogged = null;
 const INTERNET_TTL_MS = 10000;
 
-function checkInternetCached({ fresh = false } = {}) {
-  if (!fresh && Date.now() - _internetCache.at < INTERNET_TTL_MS) {
-    return Promise.resolve(_internetCache.ok);
+function checkConnectivityCached({ fresh = false } = {}) {
+  if (!fresh && _connCache.result && Date.now() - _connCache.at < INTERNET_TTL_MS) {
+    return Promise.resolve(_connCache.result);
   }
-  if (_internetCache.inflight) return _internetCache.inflight;
-  _internetCache.inflight = checkInternet().then((ok) => {
-    _internetCache = { at: Date.now(), ok, inflight: null };
-    return ok;
-  }).catch(() => {
-    _internetCache.inflight = null;
-    return false;
+  if (_connCache.inflight) return _connCache.inflight;
+  _connCache.inflight = connectivity.checkConnectivity().then((result) => {
+    _connCache = { at: Date.now(), result, inflight: null };
+    // Logged when the diagnosis changes, not on every poll.
+    const line = connectivity.describe(result);
+    const key = `${result.internet}|${result.problem}`;
+    if (key !== _connLastLogged) {
+      _connLastLogged = key;
+      console.log(`🌐 Connectivity: ${line}`);
+    }
+    return result;
+  }).catch((e) => {
+    _connCache.inflight = null;
+    return { internet: false, problem: "NO_INTERNET", clock: new Date().toISOString(), probes: {}, error: e.message };
   });
-  return _internetCache.inflight;
+  return _connCache.inflight;
+}
+
+/** true when the box can reach the internet at all (any probe answered). */
+function checkInternetCached(opts) {
+  return checkConnectivityCached(opts).then((r) => r.internet);
 }
 
 /**
@@ -3003,7 +3001,8 @@ app.get("/api/setup/status", requireAdmin, async (req, res) => {
   // the moment it registered. A camera that moves between venues, or whose WiFi
   // drops, is exactly the one that needs the UI to notice, and it could not.
   // The probe is cached, so polling this endpoint stays cheap.
-  const hasInternet = await checkInternetCached({ fresh: req.query.fresh === "1" });
+  const conn = await checkConnectivityCached({ fresh: req.query.fresh === "1" });
+  const hasInternet = conn.internet;
   let netbirdIp = null;
   try {
     const st = await netbirdGetStatus();
@@ -3019,6 +3018,8 @@ app.get("/api/setup/status", requireAdmin, async (req, res) => {
   res.json({
     registered,
     hasInternet,
+    // Why not, when something is unreachable (connectivity.js `problem`).
+    connectivityProblem: conn.problem,
     deviceName:   getDeviceName(),
     // The product spelling, for anything a person reads.  getDeviceName() stays
     // the canonical lowercase identifier the backend and NetBird know it by.
