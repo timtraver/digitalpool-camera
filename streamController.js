@@ -363,6 +363,70 @@ class StreamController extends EventEmitter {
   }
 
   /**
+   * Card index → card id ("Lite", "SE", "Device_1") from /proc/asound/cards.
+   * @returns {Map<number, string>}
+   */
+  static alsaCardIds() {
+    const ids = new Map();
+    try {
+      const text = fs.readFileSync("/proc/asound/cards", "utf8");
+      for (const m of text.matchAll(/^\s*(\d+)\s+\[([^\]\s]+)\s*\]/gm)) ids.set(Number(m[1]), m[2]);
+    } catch (_) { /* no ALSA */ }
+    return ids;
+  }
+
+  /**
+   * The audio device setting, in the form that follows the device.
+   *
+   * ALSA numbers USB sound cards in the order they appear, so "plughw:2,0" is
+   * whatever card happened to come up third — after a reboot or a re-plug it
+   * can be another device or nothing. The card's id ("Lite" for an OBSBOT
+   * Tiny 2 Lite, "SE" for a Tiny SE, "Device" for a C-Media dongle) stays with
+   * the device, so a setting saved as "plughw:CARD=Lite,DEV=0" keeps meaning
+   * that mic. Two cards of the same model get "Lite" and "Lite_1" in the order
+   * they appear, so between identical models it can still swap.
+   *
+   *   "plughw:2,0"            → "plughw:CARD=Lite,DEV=0"  (card 2 present now)
+   *   "plughw:9,0"            → "plughw:9,0"              (no card 9: left as is)
+   *   "plughw:CARD=Lite,DEV=0"→ unchanged
+   *   ""                      → ""                        (auto-detect at start)
+   *   anything else           → null                      (not a device name we use)
+   *
+   * Validating here matters: the setting reaches arecord, ffmpeg and the
+   * GStreamer script's argument list.
+   *
+   * @param {string} device
+   * @returns {string|null}
+   */
+  static normaliseAlsaDevice(device) {
+    if (device === undefined || device === null || device === "") return "";
+    const s = String(device).trim();
+    const num = s.match(/^(plug)?hw:(\d+)(?:,(\d+))?$/);
+    if (num) {
+      const id = StreamController.alsaCardIds().get(Number(num[2]));
+      return id ? `${num[1] || ""}hw:CARD=${id},DEV=${num[3] || 0}` : s;
+    }
+    if (/^(plug)?hw:CARD=[A-Za-z0-9_-]+(,DEV=\d+)?$/.test(s)) return s;
+    return null;
+  }
+
+  /** "plughw:CARD=<id>,DEV=<dev>" for card number N, or plughw:N,dev if it has no id. */
+  static alsaDeviceForCard(card, dev = 0) {
+    return StreamController.normaliseAlsaDevice(`plughw:${card},${dev}`) || `plughw:${card},${dev}`;
+  }
+
+  /** Card index of an ALSA device string (by number or by id), or null. */
+  static alsaCardIndex(device) {
+    if (!device) return null;
+    const byNum = String(device).match(/^(?:plug)?hw:(\d+)/);
+    if (byNum) return Number(byNum[1]);
+    const byName = String(device).match(/CARD=([^,\s]+)/);
+    if (!byName) return null;
+    for (const [idx, id] of StreamController.alsaCardIds()) if (id === byName[1]) return idx;
+    return null;
+  }
+
+  /**
    * Probe ALSA for capture devices and return the first valid plughw string,
    * or null if none are found.  Used to auto-correct a bad audioDevice setting.
    */
@@ -384,7 +448,7 @@ class StreamController extends EventEmitter {
         // Example line: "card 2: Device [USB PnP Sound Device], device 0: ..."
         const m = out.match(/card\s+(\d+):.*device\s+(\d+):/i);
         if (m) {
-          resolve(`plughw:${m[1]},${m[2]}`);
+          resolve(StreamController.alsaDeviceForCard(m[1], m[2]));
         } else {
           resolve(null);
         }
@@ -420,21 +484,7 @@ class StreamController extends EventEmitter {
 
       // Card index: "plughw:0,0" / "hw:1" give it directly; "hw:CARD=Device"
       // needs a name lookup in /proc/asound/cards ("  0 [Device         ]: ...").
-      let cardIdx = null;
-      const byNum = device.match(/^(?:plug)?hw:(\d+)/);
-      if (byNum) {
-        cardIdx = byNum[1];
-      } else {
-        const byName = device.match(/CARD=([^,\s]+)/);
-        if (byName) {
-          const cards = fs.readFileSync("/proc/asound/cards", "utf8");
-          const escaped = byName[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          const m = cards.match(
-            new RegExp(`^\\s*(\\d+)\\s+\\[${escaped}\\s*\\]`, "m")
-          );
-          if (m) cardIdx = m[1];
-        }
-      }
+      const cardIdx = StreamController.alsaCardIndex(device);
       if (cardIdx === null) return null;
 
       const streamFile = `/proc/asound/card${cardIdx}/stream0`;
@@ -468,6 +518,11 @@ class StreamController extends EventEmitter {
         const m = line.match(/^\s*Channels:\s*(\d+)/);
         if (m) channels = Math.max(channels, Number(m[1]));
       }
+      const formats = [];
+      for (const line of section.split("\n")) {
+        const m = line.match(/^\s*Format:\s*(\S+)/);
+        if (m && !formats.includes(m[1])) formats.push(m[1]);
+      }
       if (rates.size === 0) return null;
 
       // 48 kHz first: it is what the AAC encoder resamples to anyway
@@ -480,10 +535,56 @@ class StreamController extends EventEmitter {
       // destination the stereo track it expects.  A raw "hw:" device does no
       // conversion and must be asked for exactly what it has.
       const isPlug = /^plug/.test(device);
-      return { rate, channels: isPlug ? 2 : (channels || 2) };
+      const devMatch = device.match(/^(?:plug)?hw:\d+,(\d+)/) || device.match(/DEV=(\d+)/);
+      return {
+        rate,
+        channels: isPlug ? 2 : (channels || 2),
+        // What the hardware itself has — for the shared input, which opens the
+        // card raw and must ask for exactly this. See _sharedAlsaDevice().
+        card: Number(cardIdx),
+        dev: devMatch ? Number(devMatch[1]) : 0,
+        hwChannels: channels || 2,
+        format: formats.includes("S16_LE") ? "S16_LE" : (formats[0] || "S16_LE"),
+      };
     } catch (_) {
       return null;
     }
+  }
+
+  /**
+   * The name to open a USB sound card by so BOTH cameras can record from it.
+   *
+   * A sound card can be opened by one program at a time, so the second camera
+   * on a shared mic used to find it busy and stream silence. ALSA's dsnoop
+   * plugin opens the card once and hands the same samples to every program
+   * that opens it through the plugin. `dpshare` (audio/60-dp-share.conf,
+   * installed by migrations/0042) is dsnoop under a plug, so each reader still
+   * gets the rate and channel count it asks for.
+   *
+   * The card is opened at its own format, rate and channel count (dsnoop does
+   * no conversion; the plug above it does), and each card gets its own
+   * shared-memory key: ALSA's built-in dsnoop uses ONE key for every card, so
+   * Cam1 on one card and Cam2 on another would join each other's audio.
+   *
+   * Both cameras must end up with the same name for the same card, which they
+   * do: everything in it comes from the card itself, not from the camera.
+   *
+   * Returns null — open the device as configured, unshared, as before — when
+   * the plugin is not installed (box without 0042), the card is not a USB card
+   * we could read, or DP_ALSA_SHARE=0.
+   *
+   * @param {string} device ALSA device string from streamConfig.audioDevice
+   * @param {object} [params] _detectAlsaCaptureParams(device), if already read
+   * @returns {string|null}
+   */
+  _sharedAlsaDevice(device, params) {
+    if (process.env.DP_ALSA_SHARE === "0") return null;
+    if (!fs.existsSync(StreamController.ALSA_SHARE_CONF)) return null;
+    const p = params || this._detectAlsaCaptureParams(device);
+    if (!p || !Number.isInteger(p.card) || !/^[A-Z0-9_]+$/.test(p.format)) return null;
+    const ipc = StreamController.ALSA_SHARE_IPC_BASE + p.card * 32 + p.dev;
+    return `dpshare:CARD=${p.card},DEV=${p.dev},FORMAT=${p.format},` +
+      `RATE=${p.rate},CHANNELS=${p.hwChannels},IPC=${ipc}`;
   }
 
   /**
@@ -529,7 +630,7 @@ class StreamController extends EventEmitter {
             { timeout: 2000 }
           );
           if (cardRaw.trim().startsWith(usbDevPath)) {
-            return `plughw:${cardNum},0`;
+            return StreamController.alsaDeviceForCard(cardNum, 0);
           }
         } catch { /* card may not expose a udevadm path — skip */ }
       }
@@ -718,6 +819,17 @@ class StreamController extends EventEmitter {
       // to close the race that caused "Device is being used by another application":
       // previously the probe ran inside `if (useFfmpegAudio)` AFTER the GStreamer
       // Python script had already been spawned, so GStreamer's alsasrc lost the race.
+      // A setting saved by card number ("plughw:2,0", everything before
+      // 2026-12-29) is rewritten by card id while that card is present, so
+      // from here on it follows the device. See normaliseAlsaDevice().
+      if (this.streamConfig.audioDevice) {
+        const byId = StreamController.normaliseAlsaDevice(this.streamConfig.audioDevice);
+        if (byId && byId !== this.streamConfig.audioDevice) {
+          console.log(`🎤 [Cam${this.streamId}] Audio device "${this.streamConfig.audioDevice}" saved as "${byId}" so it follows the device`);
+          this.streamConfig.audioDevice = byId;
+          this.saveConfig();
+        }
+      }
       let _preProbeAudioDevice = this.streamConfig.audioDevice || "plughw:2,0";
       let _preProbeAudioDeviceBusy = false;
       // Sample rate / channel count ffmpeg will ask this device for — discovered,
@@ -734,8 +846,12 @@ class StreamController extends EventEmitter {
         this.inputSource.type !== "rtmp" &&
         this.inputSource.type !== "ndi"
       ) {
+        // Probe the card the way ffmpeg will open it. Through the shared input
+        // the other camera already recording from this card is not "busy" —
+        // only a program holding the card directly still is.
+        const probeDevice = this._sharedAlsaDevice(_preProbeAudioDevice) || _preProbeAudioDevice;
         await new Promise((resolve) => {
-          const check = spawn("arecord", ["-D", _preProbeAudioDevice, "--nonblock"], {
+          const check = spawn("arecord", ["-D", probeDevice, "--nonblock"], {
             stdio: ["ignore", "ignore", "pipe"],
           });
           // Kill the probe after 200 ms — enough time to detect EBUSY on a busy
@@ -749,10 +865,13 @@ class StreamController extends EventEmitter {
             clearTimeout(probeTimeout);
             // chkCode === null means we killed it (SIGKILL) → device was accessible
             const killedByUs = chkCode === null;
-            console.log(`🎤 [Cam${this.streamId}] pre-spawn ALSA probe "${_preProbeAudioDevice}" → exit ${chkCode}${checkErr ? " stderr: " + checkErr.trim() : ""}`);
+            console.log(`🎤 [Cam${this.streamId}] pre-spawn ALSA probe "${probeDevice}" → exit ${chkCode}${checkErr ? " stderr: " + checkErr.trim() : ""}`);
             if (!killedByUs && chkCode !== 0) {
               const isBusy = checkErr.includes("Device or resource busy") || checkErr.includes("resource busy");
-              const isMissing = checkErr.includes("No such file") || checkErr.includes("Invalid card");
+              // A card named by id that is not plugged in says "No such device"
+              // ("Cannot get card index for <id>") rather than "No such file".
+              const isMissing = checkErr.includes("No such file") || checkErr.includes("Invalid card") ||
+                                checkErr.includes("No such device") || checkErr.includes("Cannot get card index");
               if (isBusy) {
                 console.warn(`⚠️  [Cam${this.streamId}] Audio device "${_preProbeAudioDevice}" is busy — using silent audio fallback.`);
                 _preProbeAudioDeviceBusy = true;
@@ -785,6 +904,19 @@ class StreamController extends EventEmitter {
           });
           check.on("error", () => resolve()); // arecord not installed — skip
         });
+      }
+
+      // What ffmpeg actually opens: the card through the shared input when it
+      // can be (so the other camera may record from it too), otherwise the
+      // device as configured. streamConfig.audioDevice keeps the card's own
+      // name — that is what the UI shows and saves.
+      let _preProbeAudioInput = _preProbeAudioDevice;
+      if (this.streamConfig.audioEnabled && !_preProbeAudioDeviceBusy) {
+        const shared = this._sharedAlsaDevice(_preProbeAudioDevice, _preProbeAudioParams || undefined);
+        if (shared) {
+          _preProbeAudioInput = shared;
+          console.log(`🎤 [Cam${this.streamId}] Opening "${_preProbeAudioDevice}" shared (both cameras may use it): ${shared}`);
+        }
       }
 
       // Hybrid A/V sync strategy (audio-enabled SRT/RTMP):
@@ -1003,7 +1135,7 @@ class StreamController extends EventEmitter {
         // was started.  The probe already verified the device exists and is free,
         // updated this.streamConfig.audioDevice on device-not-found, and set the
         // busy flag so we can fall back to anullsrc without opening the device again.
-        let audioDevice = _preProbeAudioDevice;
+        let audioDevice = _preProbeAudioInput;
         let audioDeviceBusy = _preProbeAudioDeviceBusy;
 
         // ── Part 1: Audio input args ────────────────────────────────────────
@@ -1422,7 +1554,10 @@ class StreamController extends EventEmitter {
 
               if (isAudioErr) {
                 const devMatch = ffmpegStderrBuf.match(/cannot open audio device (\S+)/);
-                const badDev = devMatch ? devMatch[1] : (this.streamConfig.audioDevice || "plughw:2,0");
+                // Name the card as the venue picked it, not the shared-input
+                // string ffmpeg was given.
+                const badDev = devMatch && !devMatch[1].startsWith("dpshare:")
+                  ? devMatch[1] : (this.streamConfig.audioDevice || "plughw:2,0");
                 if (isBusy) {
                   reason =
                     `❌ Audio device "${badDev}" is in use by another stream.\n` +
@@ -1651,6 +1786,16 @@ class StreamController extends EventEmitter {
   }
 
   updateConfig(config) {
+    if (config && Object.prototype.hasOwnProperty.call(config, "audioDevice")) {
+      const dev = StreamController.normaliseAlsaDevice(config.audioDevice);
+      config = { ...config };
+      if (dev === null) {
+        console.warn(`⚠️  [Cam${this.streamId}] Ignoring audio device "${String(config.audioDevice).slice(0, 80)}" — not an ALSA card name`);
+        delete config.audioDevice;
+      } else {
+        config.audioDevice = dev;
+      }
+    }
     this.streamConfig = { ...this.streamConfig, ...config };
     this.saveConfig(); // Save to file
     return { success: true, config: this.streamConfig };
@@ -1870,18 +2015,19 @@ class StreamController extends EventEmitter {
     try {
       console.log(`🎤 [Cam${this.streamId}] Releasing ALSA audio capture device...`);
 
-      // Derive the /dev/snd/pcm* path from the configured audio device.
-      // Accepts plughw:X,Y or hw:X,Y formats.
+      // Derive the /dev/snd/pcm* path from the configured audio device —
+      // by number (plughw:X,Y) or by card id (plughw:CARD=Lite,DEV=0).
       const audioDevice = this.streamConfig.audioDevice || "";
-      const cardMatch = audioDevice.match(/(?:plug)?hw:(\d+),(\d+)/i);
-      if (!cardMatch) {
-        // audioDevice not yet set or unrecognised format — skip to avoid
-        // accidentally killing an unrelated process with a broad pkill.
-        console.warn(`⚠️  [Cam${this.streamId}] Audio device "${audioDevice}" format unrecognised — skipping audio cleanup`);
+      const cardIdx = StreamController.alsaCardIndex(audioDevice);
+      const devMatch = audioDevice.match(/^(?:plug)?hw:\d+,(\d+)/) || audioDevice.match(/DEV=(\d+)/);
+      if (cardIdx === null) {
+        // audioDevice not yet set, unrecognised, or its card is not plugged in
+        // — skip rather than kill anything on a guess.
+        console.warn(`⚠️  [Cam${this.streamId}] Audio device "${audioDevice}" is not a present card — skipping audio cleanup`);
         return;
       }
 
-      const pcmPath = `/dev/snd/pcmC${cardMatch[1]}D${cardMatch[2]}c`;
+      const pcmPath = `/dev/snd/pcmC${cardIdx}D${devMatch ? devMatch[1] : 0}c`;
       console.log(`🎤 [Cam${this.streamId}] Checking ${pcmPath} (${audioDevice})...`);
 
       // Identify which PIDs are holding this PCM device.
@@ -3455,6 +3601,11 @@ class StreamController extends EventEmitter {
     });
   }
 }
+
+// The shared-mic input (see _sharedAlsaDevice). The key base spells "DP" in
+// its top bytes; card * 32 + device is added, so no two cards share one.
+StreamController.ALSA_SHARE_CONF = "/etc/alsa/conf.d/60-dp-share.conf";
+StreamController.ALSA_SHARE_IPC_BASE = 0x44500000;
 
 module.exports = StreamController;
 module.exports.redactStreamKey = redactStreamKey;

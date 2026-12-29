@@ -5799,22 +5799,32 @@ app.get("/api/audio/devices", requireAuth, async (req, res) => {
     // only matches a single word.
     const { stdout } = await execAsync("arecord -l 2>/dev/null || true", { timeout: 3000 });
     const devices = [];
-    const re = /^card\s+(\d+):\s+\S+\s+\[([^\]]+)\],\s+device\s+(\d+):\s+[^\[]*\[([^\]]*)\]/;
+    const re = /^card\s+(\d+):\s+(\S+)\s+\[([^\]]+)\],\s+device\s+(\d+):\s+[^\[]*\[([^\]]*)\]/;
     for (const line of stdout.split("\n")) {
       const m = re.exec(line.trim());
       if (!m) continue;
-      const [, card, cardName, device, devName] = m;
+      const [, card, cardId, cardName, device, devName] = m;
       // Use plughw: instead of hw: so the ALSA plug layer handles format and
       // channel conversion automatically (mono dongle → stereo, S16 → float).
       // Note that plug does NOT rescue an unsupported *rate*: the hardware's
       // advertised rate set is still enforced, which is why the capture rate is
       // discovered per card in streamController._detectAlsaCaptureParams()
       // rather than hardcoded.
-      const hw = `plughw:${card},${device}`;
+      //
+      // Named by the card's id, not its number (2026-12-29): ALSA numbers USB
+      // cards in the order they appear, so "plughw:2,0" can be another device
+      // after a reboot; "plughw:CARD=Lite,DEV=0" stays with the OBSBOT. See
+      // StreamController.normaliseAlsaDevice().
+      const hw = /^[A-Za-z0-9_-]+$/.test(cardId)
+        ? `plughw:CARD=${cardId},DEV=${device}`
+        : `plughw:${card},${device}`;
       const label = devName ? `${cardName} — ${devName} (${hw})` : `${cardName} (${hw})`;
       devices.push({ device: hw, name: label });
     }
-    const current = getSC(camIdx).streamConfig.audioDevice || "";
+    // A setting still saved by number is shown as the card it points at now,
+    // so the list pre-selects it.
+    const saved = getSC(camIdx).streamConfig.audioDevice || "";
+    const current = StreamController.normaliseAlsaDevice(saved) ?? saved;
     res.json({ success: true, devices, current });
   } catch (e) {
     res.json({ success: false, error: e.message, devices: [] });

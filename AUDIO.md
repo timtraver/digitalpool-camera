@@ -199,3 +199,35 @@ strength slider. Off, or `0%`, leaves the filter out of the chain entirely
 rather than running it as an expensive passthrough. Either way the change takes
 effect when the stream next starts — it is baked into the pipeline, like the
 audio device and the resolution.
+
+## One mic, two cameras
+
+A USB sound card can be opened by one program at a time, so with one mic and
+two cameras the second stream used to find the card busy and send silence (the
+two-bar meter). Since migration 0042 both cameras can pick the same card, for
+example a camera with no mic of its own using the OBSBOT's.
+
+`audio/60-dp-share.conf` (installed to `/etc/alsa/conf.d/`) defines `dpshare`:
+ALSA's dsnoop plugin, which opens the card once and gives every reader the same
+samples, under a plug that converts to whatever each reader asks for.
+`streamController._sharedAlsaDevice()` builds the name from the card itself, so
+both cameras arrive at the same one:
+
+    dpshare:CARD=2,DEV=0,FORMAT=S16_LE,RATE=32000,CHANNELS=2,IPC=1146093632
+
+Each card gets its own shared-memory key (`IPC`). ALSA's built-in `dsnoop`
+uses one key for every card, which would hand a camera on one card the sound
+of another. Either camera can stop or restart without a gap in the other's
+audio, whichever opened the card first. A program holding the card directly
+(`plughw:` rather than `dpshare:`) still excludes the shared readers and vice
+versa, so that case still falls back to silence. The music filter runs once per
+camera, about 6% of an N97 core each.
+
+### The setting follows the device
+
+The audio device is saved by the card's id, `plughw:CARD=Lite,DEV=0`, not
+its number, `plughw:2,0`. ALSA numbers USB cards in the order they appear, so a
+number can mean another device, or nothing, after a reboot or a re-plug. A
+setting saved by number is rewritten by id the next time its stream starts.
+Two cards of the same model get `Lite` and `Lite_1` in the order they appear,
+so between identical models the setting can still swap.
