@@ -85,6 +85,12 @@ backend keeps the last report per box in RTDB `duocastBoxes/health/<mac>`, and
 stop. The server sets the interval (`interval_s` in its answer); a 4xx (an older backend
 or an unknown MAC) backs the box off to hourly.
 
+**`boxCommands.js` + `boxSignal.js`** — settings changed from a venue's Devices tab on
+digitalpool.com (so far a camera's overlay). Commands arrive in the heartbeat's answer, signed
+with the Bluetooth grant key and bound to this MAC and venue; `boxSignal.js` holds a
+Realtime Database event stream open so they arrive in seconds. Only the handlers listed in
+`server.js` exist. See `BOX_COMMANDS.md`, the contract shared with digitalpool-antd.
+
 **`hdmiOutput.js` + `hdmi-output.py`** — HDMI out (2026-12-23). Each HDMI port can show one
 camera's frames as they leave the overlay stage (stream running) or its idle preview (not).
 Both pipelines publish a fixed NV12 1080p `shmsink` tap per camera behind a valve that opens

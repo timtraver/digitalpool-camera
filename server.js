@@ -30,6 +30,8 @@ const subscriptionManager = require("./subscriptionManager");
 const { SoftwareUpdater, install: installSoftware } = require("./softwareUpdate");
 const connectivity = require("./connectivity");
 const { BoxHeartbeat } = require("./boxHeartbeat");
+const { BoxCommands } = require("./boxCommands");
+const { BoxSignal } = require("./boxSignal");
 const { HdmiOutput, hdmiTapSocket } = require("./hdmiOutput");
 const { MEDIAMTX_API_TOKEN, MEDIAMTX_AUTH, MEDIAMTX_AUTH_HEADERS } = require("./mediamtxApi");
 
@@ -468,22 +470,44 @@ const softwareUpdater = new SoftwareUpdater({
 });
 softwareUpdater.start();
 
+// Who this box is to DigitalPool.
+const boxIdentity = () => {
+  const cfg = loadRemoteConfig();
+  return {
+    registered: isRegistered(),
+    macAddress: cfg.macAddress || getPrimaryMac(),
+    venueId:    cfg.venueId    || "",
+    deviceId:   cfg.deviceId   || "",
+    netbirdIp:  cfg.netbirdIp  || "",
+  };
+};
+
+// Settings changed from a venue's Devices tab on digitalpool.com, collected with the
+// heartbeat and carried out here (boxCommands.js, BOX_COMMANDS.md). The list is the
+// whole of what DigitalPool can tell a box to do this way.
+const boxCommands = new BoxCommands({
+  getIdentity: boxIdentity,
+  keysFile:  path.join(__dirname, "ble", "grant-keys.json"),
+  stateFile: path.join(__dirname, "box-commands.json"),
+  handlers: {
+    "overlay.set": async ({ camera, id }) => {
+      if (typeof id !== "string" || !id) throw new Error("No overlay was named.");
+      // Past the minute-old cache: the overlay may have been made just now, or the
+      // camera moved to another table, which its overlay URLs name.
+      if (id !== NONE_OVERLAY_ID && id !== BUILTIN_OVERLAY_ID) await fetchOverlayList(camera, { refresh: true });
+      await bleOverlaySet(camera, { id }, "from DigitalPool");
+    },
+  },
+});
+
 // Reporting in to DigitalPool every couple of minutes (boxHeartbeat.js), so
 // /admin/duocast-boxes shows which boxes are up — nothing can reach a box from
 // that page, so the box tells it instead. Registered or not: the server accepts a
 // box it shipped, and refuses (and we back off from) a MAC it does not know.
 const boxHeartbeat = new BoxHeartbeat({
   repoDir: __dirname,
-  getIdentity: () => {
-    const cfg = loadRemoteConfig();
-    return {
-      registered: isRegistered(),
-      macAddress: cfg.macAddress || getPrimaryMac(),
-      venueId:    cfg.venueId    || "",
-      deviceId:   cfg.deviceId   || "",
-      netbirdIp:  cfg.netbirdIp  || "",
-    };
-  },
+  commands: boxCommands,
+  getIdentity: boxIdentity,
   getCameras: async () => {
     const cams = [];
     for (const [camera, sc] of [[1, streamController], [2, streamController2]]) {
@@ -492,7 +516,7 @@ const boxHeartbeat = new BoxHeartbeat({
         const p = await mediamtxGet(`/v3/paths/get/${sc.mediamtxPathName}`);
         readers = Array.isArray(p.readers) ? p.readers.length : 0;
       } catch { /* path not published: no readers */ }
-      cams.push({ camera, streaming: !!sc.isStreaming, readers });
+      cams.push({ camera, streaming: !!sc.isStreaming, readers, overlay: reportedOverlay(camera) });
     }
     return cams;
   },
@@ -501,6 +525,8 @@ const boxHeartbeat = new BoxHeartbeat({
     callDigitalPoolFunction(process.env.DIGITALPOOL_REGISTER_FUNCTION || "registerCameraDevice", payload, { timeout: 15000 }),
 });
 boxHeartbeat.start();
+const boxSignal = new BoxSignal({ getMac: () => boxIdentity().macAddress, onSignal: () => boxHeartbeat.nudge() });
+boxSignal.start();
 
 // BLE onboarding bridge — the Node half of the phone-sets-the-network flow.
 // ble/dp-ble.py owns the radio and connects to the socket this opens; see
@@ -1154,6 +1180,21 @@ function bleCurrentOverlay(camIdx) {
   return { id: hit ? hit.id : url, name: hit ? hit.name : null };
 }
 
+/**
+ * The overlay picked on a camera, for the heartbeat: { id, name?, forced? }. `forced`
+ * says the stream carries DigitalPool's default whatever is picked (an account with no
+ * plan). The id comes out of the URL when no list has been fetched since boot, and a URL
+ * that is none of ours is only called "custom": it may hold something private.
+ */
+function reportedOverlay(camIdx) {
+  const current = bleCurrentOverlay(camIdx);
+  const forced = subscriptionManager.defaultOverlayRequired() ? { forced: true } : {};
+  if (!current) return { id: NONE_OVERLAY_ID, ...forced };
+  const inUrl = /\/overlays\/(\d+)(?:[/?#]|$)/.exec(current.id);
+  const id = /^https?:/i.test(current.id) ? (inUrl ? inUrl[1] : "custom") : String(current.id);
+  return { id, ...(current.name ? { name: current.name } : {}), ...forced };
+}
+
 /** §6.15 `overlay.list`. */
 async function bleOverlayList(camIdx, args = {}) {
   const offset = Math.max(0, parseInt(args.offset, 10) || 0);
@@ -1421,7 +1462,7 @@ function setDefaultOverlays(reason) {
   return _defaultOverlayRun;
 }
 
-async function bleOverlaySet(camIdx, args = {}) {
+async function bleOverlaySet(camIdx, args = {}, via = "over BLE") {
   const raw = args.id;
   const id = raw === null || raw === undefined || raw === NONE_OVERLAY_ID ? null : String(raw);
 
@@ -1475,7 +1516,7 @@ async function bleOverlaySet(camIdx, args = {}) {
     // bug: applyEffectiveOverlay() stops the refresh timer and nothing else, so
     // the last PNG stayed on disk and the pipeline kept drawing it. Stopping
     // the producer is what removes it, because that deletes the file.
-    await stopOverlayProducer(camIdx, "Overlay set to None over BLE");
+    await stopOverlayProducer(camIdx, `Overlay set to None ${via}`);
     // Then put a transparent frame back, so a pipeline that already has the
     // overlay element can hot-swap to nothing rather than being respawned.
     // gst-idle-preview.py reloads on mtime, so this lands within its poll —
@@ -1500,7 +1541,7 @@ async function bleOverlaySet(camIdx, args = {}) {
   // selected when it started, or it is above 1080p) can't show one until it is
   // rebuilt — that was the 2026-12-09 bug on 85E4: overlay.set answered ok and
   // nothing appeared. Not awaited, for the same reason as below.
-  if (url && sc.isStreaming) rebuildStreamForOverlay(camIdx, "Overlay set over BLE");
+  if (url && sc.isStreaming) rebuildStreamForOverlay(camIdx, `Overlay set ${via}`);
 
   // An idle one does, and it is NOT awaited:
   // draining the start queue and respawning took 4.9 s when measured, which is
@@ -1509,7 +1550,7 @@ async function bleOverlaySet(camIdx, args = {}) {
   // which is true the moment the config is written; the preview catches up a
   // second or two later, which is what the app asked for.
   if (!sc.isStreaming && !hotSwapped) {
-    const reason = `Overlay set to ${id || "none"} over BLE`;
+    const reason = `Overlay set to ${id || "none"} ${via}`;
     const warn = (e) => console.warn(`⚠️  [Cam${camIdx}] idle preview rebuild: ${e.message}`);
     if (url && _idlePreviewHasOverlay[camIdx]) {
       // The element is already in the running pipeline, which reloads the PNG
@@ -1537,7 +1578,7 @@ async function bleOverlaySet(camIdx, args = {}) {
   }
   io.emit("streamStatus", { ...sc.getStatus(), cameraIndex: camIdx });
 
-  console.log(`🎨 [Cam${camIdx}] Overlay set over BLE: ${id || "none"}`);
+  console.log(`🎨 [Cam${camIdx}] Overlay set ${via}: ${id || "none"}`);
   return { camera: camIdx, current: bleCurrentOverlay(camIdx) };
 }
 
