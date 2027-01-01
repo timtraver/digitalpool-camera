@@ -11,7 +11,13 @@
 //
 // The report (all fields optional to the server, which sanitises and caps them):
 //   hostname, commit, boot_at, uptime_s, interval_s, rescued_by_watchdog,
-//   cameras: [{ camera, streaming, readers }], temp_c, load1, netbird_ip, local_ip
+//   cameras: [{ camera, streaming, readers, overlay }], temp_c, load1, netbird_ip, local_ip,
+//   commands: the names of the commands this box understands (boxCommands.js)
+//
+// The answer can also carry `commands`: settings changed on digitalpool.com, signed,
+// for this box to carry out. What came of them goes back as `results` in a report sent
+// straight after. boxSignal.js calls nudge() when something is waiting, so a change
+// doesn't sit until the next report. See BOX_COMMANDS.md.
 //
 // `rescued_by_watchdog` is true when this boot followed a hardware-watchdog reset —
 // the box froze and dp-oc-watchdog (migration 0035) brought it back. It is read once
@@ -28,6 +34,8 @@ const { execFile } = require("child_process");
 const DEFAULT_INTERVAL_S = 120;
 const BACKOFF_S = 3600;
 const FIRST_DELAY_S = 45;   // let NetworkManager/NetBird settle after boot
+const FOLLOW_UP_S = 1;      // a command was carried out: say how it went
+const NUDGE_GAP_S = 2;      // never closer together than this, however often we are nudged
 const MIN_S = 30;
 const MAX_S = 3600;
 
@@ -61,13 +69,19 @@ class BoxHeartbeat {
    * @param {() => Promise<string|null>} deps.getLocalIp
    * @param {(payload: object) => Promise<{statusCode:number, body:object}>} deps.call
    * @param {string} deps.repoDir
+   * @param {import("./boxCommands").BoxCommands} [deps.commands]
    */
-  constructor({ getIdentity, getCameras, getLocalIp, call, repoDir }) {
+  constructor({ getIdentity, getCameras, getLocalIp, call, repoDir, commands = null }) {
     this.getIdentity = getIdentity;
     this.getCameras = getCameras;
     this.getLocalIp = getLocalIp;
     this.call = call;
     this.repoDir = repoDir;
+    this.commands = commands;
+    this.results = [];      // what came of commands, until a report has delivered it
+    this.beating = false;
+    this.nudged = false;
+    this.lastBeatAt = 0;
     this.intervalS = DEFAULT_INTERVAL_S;
     this.timer = null;
     this.commit = null;
@@ -90,19 +104,35 @@ class BoxHeartbeat {
     return { interval_s: this.intervalS, last_ok_at: this.lastOkAt, last_outcome: this.lastOutcome };
   }
 
+  /** Something is waiting at DigitalPool: report now rather than at the next interval. */
+  nudge() {
+    if (this.beating) { this.nudged = true; return; }
+    // Not started, stopped, or still starting up: the first report collects it anyway,
+    // once the cameras have had time to come up.
+    if (!this.timer || !this.lastBeatAt) return;
+    const since = (Date.now() - this.lastBeatAt) / 1000;
+    this._schedule(Math.max(0, NUDGE_GAP_S - since));
+  }
+
   _schedule(seconds) {
+    if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => this._tick(), seconds * 1000);
     if (this.timer.unref) this.timer.unref();
   }
 
   async _tick() {
     let next = this.intervalS;
+    this.beating = true;
+    this.nudged = false;
+    this.lastBeatAt = Date.now();
     try {
       next = await this.beat();
     } catch (err) {
       this._note(`failed: ${err.message}`);
     }
-    this._schedule(next);
+    this.beating = false;
+    if (!this.timer) return;  // stopped meanwhile
+    this._schedule(this.nudged ? Math.min(next, NUDGE_GAP_S) : next);
   }
 
   /** Send one report. Resolves to the number of seconds until the next one. */
@@ -112,12 +142,14 @@ class BoxHeartbeat {
       this._note("no MAC address yet");
       return BACKOFF_S;
     }
+    const sent = this.results;
     const payload = {
       action: "heartbeat",
       macAddress: id.macAddress,
       ...(id.registered && id.venueId ? { venueId: id.venueId } : {}),
       ...(id.registered && id.deviceId ? { deviceId: id.deviceId } : {}),
       heartbeat: await this.collect(id),
+      ...(sent.length ? { results: sent } : {}),
     };
 
     let res;
@@ -134,6 +166,15 @@ class BoxHeartbeat {
       if (Number.isFinite(asked)) this.intervalS = clamp(Math.round(asked), MIN_S, MAX_S);
       this.lastOkAt = new Date().toISOString();
       this._note("ok");
+      this.results = this.results.filter((r) => !sent.includes(r));
+      if (this.commands && Array.isArray(body.commands) && body.commands.length) {
+        const done = await this.commands.run(body.commands);
+        this.results = done.map(({ fresh, ...result }) => result);
+        // Only a new outcome is worth a report of its own. Repeating an old one waits
+        // its turn, so a server that keeps handing back the same command can't make
+        // this box report every second.
+        if (done.some((r) => r.fresh)) return FOLLOW_UP_S;
+      }
       return this.intervalS;
     }
     // 4xx: an older backend without the action, or a box it does not know. Back off.
@@ -170,6 +211,7 @@ class BoxHeartbeat {
       load1: Math.round(os.loadavg()[0] * 100) / 100,
       netbird_ip: id.netbirdIp || null,
       local_ip: localIp,
+      ...(this.commands ? { commands: this.commands.names() } : {}),
     };
   }
 

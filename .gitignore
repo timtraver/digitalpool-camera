@@ -160,3 +160,7 @@ vendor/obsbot-sdk/bin/
 # Software update pending after registration (softwareUpdate.js) — runtime state
 .software-update.json
 hdmi-config.json
+
+# The last change from DigitalPool carried out per camera (boxCommands.js) — runtime state
+box-commands.json
+box-commands.json.tmp
